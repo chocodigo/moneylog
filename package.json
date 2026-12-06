@@ -6,7 +6,10 @@
   "type": "module",
   "scripts": {
     "start": "tsx src/index.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test tests/*.test.ts",
+    "gmail:auth": "tsx src/integrations/gmail/auth-cli.ts",
+    "gmail:check": "tsx src/integrations/gmail/check-cli.ts"
   },
   "devEngines": {
     "packageManager": {
@@ -20,5 +23,8 @@
     "@types/node": "^26.6.11",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"
+  },
+  "dependencies": {
+    "postal-mime": "^4.2.1"
   }
 }

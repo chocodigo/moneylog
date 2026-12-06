@@ -6,11 +6,18 @@ dist/
 .env.*
 !.env.example
 credentials.json
+client_secret*.json
 token.json
 *.pem
 
 # 실제 이메일 데이터 (data/samples/ 에는 가상 샘플만 둔다)
 data/private/
+
+# 사용자 검토 전 익명화 샘플. 검토 후 expected.json의 anonymized를 true로 바꾸고 이 블록을 지운다
+tests/fixtures/emails/
+tests/fixtures/sms/*.txt
+tests/fixtures/sms/expected.json
+tests/fixtures/pairs/expected.json
 
 # DB
 *.db

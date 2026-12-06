@@ -59,11 +59,11 @@
 
 ### Task 2. Gmail 연동 (P0)
 
-- [ ] Google Cloud 및 Gmail API 설정
-- [ ] OAuth 인증
-- [ ] 신규 메일 조회
-- [ ] 주문내역 메일 필터링
-- [ ] 이메일 본문 추출
+- [x] Google Cloud 및 Gmail API 설정
+- [x] OAuth 인증
+- [x] 신규 메일 조회 (최근 N일 기간 조회. 증분 조회는 Task 5)
+- [x] 주문내역 메일 필터링
+- [x] 이메일 본문 추출
 
 완료 기준:
 실제 주문내역 메일 한 건 이상을 코드에서 읽을 수 있다.
@@ -372,6 +372,27 @@ Webhook을 이용한 단방향 메시지 전송으로 소비 리포트 기능을
 - 사용자 결정 반영: '미용' 카테고리 추가(PRD 5.1, 맞는 카테고리가 없으면 새로 추가하는 원칙 명시), 가맹점명 괄호 제거 규칙을 PRD 7장에 추가, 탈모 샴푸 상품명은 그대로 유지
 - 남은 일: 사용자가 익명화본(`tests/fixtures/emails`, `sms`)을 직접 훑어본 뒤 `anonymized: true` → Task 1 "실제 주문내역 샘플 확보", "테스트용 익명화 데이터 작성" 완료 처리
 - 다음 작업: 사용자 검토 반영 → `anonymized: true` → Task 1 샘플 항목 완료 처리 → Task 2 (Gmail 연동) (메일·문자 쌍은 공통 `payment_group`으로 연결) → 사용자 검토 후 `anonymized: true`
+- Task 2 시작 (사용자가 Task 1 완료로 판단. 단 Task 1의 환경변수·샘플 항목과 `anonymized` 값은 아직 갱신 전)
+  - `postal-mime` 설치 (MIME 파싱. EUC-KR(`ks_c_5601-1987`) 메일 디코딩 확인). Gmail API·OAuth는 라이브러리 없이 `fetch`
+  - `src/core/email.ts`: 공통 메일 타입 `EmailMessage`, `parseEmail`, 주문 메일 판정 `matchOrderEmail`(제목 기준), `htmlToText`
+  - `src/integrations/gmail/`: OAuth(데스크톱 앱, 127.0.0.1 루프백, PKCE·state, `gmail.readonly`), `invalid_grant` 시 재인증 안내, 최근 N일 주문 메일 조회(`format=raw`로 원본 보존)
+  - `pnpm gmail:auth`(refresh token을 화면 출력 없이 `.env`에 저장, 권한 600), `pnpm gmail:check`(제목·본문 없이 메타데이터만 출력)
+  - 대체 경로: `src/integrations/sampleEmails.ts`로 익명화 샘플을 같은 모양으로 읽음. `pnpm test` 3/3 통과 (샘플 6/6 필터 통과, 본문에 정답 결제 금액 존재)
+  - 인증 콜백을 가짜 클라이언트로 점검: 잘못된 state 거부, 정상 콜백은 토큰 교환까지 도달
+  - 문서: `docs/gmail-setup.md` (Console 설정, 토큰 보안, 테스트 모드 7일 만료와 재인증), `.gitignore`에 `client_secret*.json` 추가
+  - "신규 메일 조회"는 최근 N일 기간 조회로 구현. 마지막 처리 메일 기억(증분 조회)은 저장소가 생기는 Task 5에서 붙임
+  - 대기: 사용자의 Google Cloud Console 설정 → `pnpm gmail:auth` → `pnpm gmail:check`로 실제 메일 1건 이상 확인 후 Task 2 항목 완료 처리. 60분 안에 안 되면 샘플 메일로 대체하고 Task 3으로 넘어감
+- Git 히스토리 정리 (공개 저장소에 검토 전 샘플이 push되어 있었음)
+  - 두 커밋을 다시 만들어 검토 전 샘플 16개(`tests/fixtures/emails/` 전체, `sms/*.txt`, `sms/expected.json`, `pairs/expected.json`)를 제거하고, `scripts/anonymize_fixtures.py` 주석의 마스킹된 실명을 `홍*동`으로 바꿈. 커밋 메시지·작성자·날짜는 유지 (`05e9c23`→`cedbf34`, `2c8c56a`→`b7f4220`), `origin/main` 강제 push
+  - 샘플 파일은 로컬에 그대로 있고 `.gitignore`로 막아 둠. 검토 후 `anonymized: true`로 바꾸고 해당 블록을 지운 뒤 커밋
+  - 백업: `data/private/pre-rewrite.bundle`(옛 히스토리 전체), `data/private/fixtures-backup/`
+  - 남은 위험: GitHub에서 옛 커밋 `05e9c23`이 SHA로 여전히 열림 (API·raw 파일 200 확인). 완전 삭제는 저장소 비공개 전환, 삭제 후 재생성, GitHub Support 요청 중 사용자 결정 필요
+  - `pnpm approve-builds`로 esbuild 빌드 허용(`pnpm-workspace.yaml`), `pnpm install --frozen-lockfile` 통과
+  - 옛 커밋 개인정보 검사(값 출력 없이 개수만): 0000이 아닌 휴대폰 번호 0, 실제 이메일 0(PG사 발신 주소만), 원본 주문·승인번호 0/9, 원본 이메일 0/4. `redact.json`이 비어 있어 라벨 없는 주소는 대조 불가. 사용자 판단으로 저장소는 공개 유지
+- Task 2 완료: 사용자가 Console 설정·`pnpm gmail:auth` 완료(테스트 사용자 미등록으로 `access_denied` 1회 후 등록해 해결). `pnpm gmail:check` 결과 최근 14일 검색 20건 중 주문 메일 14건(쿠팡 11: PG사 8, 가족 전달 3 / 네이버페이 3), 14건 모두 본문에 금액 표기 있음
+  - 걸러진 6건은 모두 쿠팡 직접 발송: `e.coupang.com` 4건(제목 "주문", 본문 금액 있음, 주문 완료 안내로 추정), `coupang.com` 2건(금액 없음). 같은 결제의 PG 메일과 겹쳐 이중 집계될 수 있어 제외 유지. 포함 여부는 사용자 확인 필요
+  - 토큰 재발급 시점: 2026-12-06. 테스트 모드라 약 2026-12-13에 만료 예상. 중간 공유 전 재인증 불필요
+- 다음 작업: Task 3 (문자 수집 API)
 
 ### 2026-12-07
 

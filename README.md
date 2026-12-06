@@ -13,7 +13,7 @@
 
 ## 현재 상태
 
-프로젝트 초기화만 끝났다. `pnpm start`와 `pnpm typecheck`가 동작하고, 기능 코드는 아직 없다. 진행 상황의 기준은 `docs/ROADMAP.md`다.
+Gmail 연동(Task 2) 완료. 실제 Gmail에서 쿠팡·네이버페이 결제 메일을 읽고 본문을 추출한다. 익명화 샘플 메일로 단위 테스트한다. 진행 상황의 기준은 `docs/ROADMAP.md`, Gmail 설정은 `docs/gmail-setup.md`다.
 
 ## 메신저 전략
 
@@ -34,7 +34,7 @@ Node.js, TypeScript, pnpm, Gmail API, Express (문자 수신 API), Ollama (qwen3
 
 Drizzle ORM 사용 여부는 Task 5(SQLite)에서 정한다. 설치는 각 Task에서 필요할 때 한다.
 
-현재 설치된 것은 `typescript`, `tsx`, `@types/node`뿐이다. 나머지는 필요한 단계에서 설치한다.
+현재 설치된 것은 `typescript`, `tsx`, `@types/node`, `postal-mime`(메일 MIME 파싱)이다. Gmail API와 OAuth는 라이브러리 없이 `fetch`로 호출한다. 나머지는 필요한 단계에서 설치한다.
 
 ## 설계 원칙
 
@@ -87,6 +87,11 @@ Gmail 인증이 지연되면 익명화한 샘플 이메일로 AI 분석을 먼�
 pnpm install
 pnpm start       # src/index.ts 실행
 pnpm typecheck   # 타입 검사
+pnpm test        # 단위 테스트 (익명화 샘플 메일 파싱·필터)
+pnpm gmail:auth  # Gmail OAuth 인증·재인증 (브라우저 필요)
+pnpm gmail:check # 실제 Gmail에서 주문 메일 조회 확인
 ```
+
+Gmail 설정, 토큰 만료와 재인증은 `docs/gmail-setup.md`를 본다.
 
 인증 정보는 `.env.example`을 복사해 `.env`를 만들고 채운다. 문자 API 토큰은 직접 만든 긴 무작위 문자열을 쓴다 (32바이트 이상, 예: `openssl rand -hex 32`). `.env`는 Git에 포함되지 않는다.
