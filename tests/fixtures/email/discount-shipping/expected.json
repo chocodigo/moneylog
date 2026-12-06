@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "case_id": "email/discount-shipping",
+  "status": "pending_real_sample",
+  "provenance": null,
+  "source": "email",
+  "input_file": "email.txt",
+  "anonymized": false,
+  "purpose": "할인과 배송비가 섞인 주문내역에서 '실제 결제 금액'을 고르는지 확인",
+  "checks": [
+    "paid_amount는 상품합계가 아니라 할인·배송비 반영 후 실제 결제 금액이다",
+    "amount_candidates에 상품합계, 할인액, 배송비, 최종 결제액이 함께 잡히는지",
+    "LLM이 최종 결제액이 아닌 값을 고르면 미확인 처리되어 확정 합계에서 제외되는지"
+  ],
+  "expected": null,
+  "duplicate": null,
+  "notes": "실제 샘플 확보 후 template의 expected 블록을 채운다."
+}

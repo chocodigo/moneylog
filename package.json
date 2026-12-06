@@ -1,0 +1,24 @@
+{
+  "name": "moneylog",
+  "version": "0.1.0",
+  "description": "주문내역 이메일을 분류해 매일 밤 소비 요약을 메신저로 전달하는 AI 가계부 에이전트",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "tsx src/index.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devEngines": {
+    "packageManager": {
+      "name": "pnpm",
+      "version": "12.26.0",
+      "onFail": "download"
+    }
+  },
+  "packageManager": "pnpm@12.26.0",
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  }
+}

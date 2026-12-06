@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "case_id": "폴더명과 동일하게",
+  "status": "pending_real_sample",
+  "provenance": "real_anonymized",
+  "source": "email",
+  "input_file": "email.txt",
+  "anonymized": false,
+  "expected": {
+    "event_type": "PAYMENT",
+    "merchant": "원문에 적힌 가맹점명 그대로",
+    "merchant_normalized": "정규화 결과(공백·(주)·지점명 제거 등)",
+    "paid_amount": 0,
+    "amount_candidates": [0],
+    "amount_breakdown": { "items_total": null, "discount": null, "shipping_fee": null },
+    "category": "식비",
+    "confirmation": "확정",
+    "counts_toward_confirmed_total": true,
+    "times": { "ordered_at": null, "approved_at": null }
+  },
+  "duplicate": { "expected_candidate": false, "likelihood": null, "compared_time_kind": null },
+  "notes": ""
+}

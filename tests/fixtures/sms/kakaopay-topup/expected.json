@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "case_id": "sms/kakaopay-topup",
+  "status": "pending_real_sample",
+  "provenance": null,
+  "source": "sms",
+  "input_file": "sms.txt",
+  "anonymized": false,
+  "purpose": "카카오페이머니 충전 문자를 TOP_UP으로 분류하고 소비 합계에서 제외하는지 확인",
+  "checks": [
+    "event_type은 TOP_UP이다 (PAYMENT 아님)",
+    "confirmation은 미확인이다",
+    "counts_toward_confirmed_total은 false이다",
+    "사용처·실제 사용 금액을 묻는 질문 대상이 된다 (PRD 8장)"
+  ],
+  "expected": null,
+  "duplicate": null,
+  "notes": "충전 직후 같은 금액의 결제 문자가 있으면 pairs가 아닌 별도 케이스로 둔다 (충전과 결제는 독립 이벤트)."
+}

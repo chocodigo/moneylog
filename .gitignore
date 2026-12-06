@@ -1,0 +1,20 @@
+node_modules/
+dist/
+
+# 인증 정보
+.env
+.env.*
+!.env.example
+credentials.json
+token.json
+*.pem
+
+# 실제 이메일 데이터 (data/samples/ 에는 가상 샘플만 둔다)
+data/private/
+
+# DB
+*.db
+*.sqlite
+*.sqlite3
+
+.DS_Store

@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "case_id": "sms/cancel-refund",
+  "status": "pending_real_sample",
+  "provenance": null,
+  "source": "sms",
+  "input_file": "sms.txt",
+  "anonymized": false,
+  "purpose": "승인취소·환불 문자를 REFUND로 분류하고 원본을 보존하는지 확인",
+  "checks": [
+    "event_type은 REFUND이다",
+    "counts_toward_confirmed_total은 false이다 (상세 정산은 P2)",
+    "원래 결제 이벤트를 삭제하거나 수정하지 않는다",
+    "원본 문자가 그대로 보존된다"
+  ],
+  "expected": null,
+  "duplicate": null,
+  "notes": "원 결제 문자가 있으면 같은 case 폴더에 original_payment_sms.txt로 함께 둔다 (선택)."
+}
