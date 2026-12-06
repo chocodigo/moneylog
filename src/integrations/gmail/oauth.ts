@@ -13,13 +13,7 @@ export interface GmailConfig {
   refreshToken: string;
 }
 
-export function loadEnv(): void {
-  try {
-    process.loadEnvFile(".env");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
-}
+export { loadEnv } from "../env.ts";
 
 export function readClientConfig(): Omit<GmailConfig, "refreshToken"> {
   const clientId = process.env.GMAIL_CLIENT_ID;

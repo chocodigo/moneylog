@@ -13,7 +13,10 @@
 
 ## 현재 상태
 
-Gmail 연동(Task 2) 완료. 실제 Gmail에서 쿠팡·네이버페이 결제 메일을 읽고 본문을 추출한다. 익명화 샘플 메일로 단위 테스트한다. 진행 상황의 기준은 `docs/ROADMAP.md`, Gmail 설정은 `docs/gmail-setup.md`다.
+- **Gmail 연동(Task 2) 완료.** 실제 Gmail에서 쿠팡·네이버페이 결제 메일을 읽고 본문을 추출한다. 익명화 샘플 메일로 단위 테스트한다. 설정은 `docs/gmail-setup.md`.
+- **문자 수집 API(Task 3) 구현, 아이폰 실기기 전송 확인.** `pnpm start`로 맥북에서 Express 서버를 띄우면 아이폰 단축어가 `POST /sms`로 문자를 보낸다. Bearer Token 인증과 Zod 검증을 거쳐 원본을 `data/private/sms/inbox.jsonl`에 저장한다 (SQLite는 Task 5). 설정과 실패 점검은 `docs/sms-shortcut-setup.md`.
+
+진행 상황의 기준은 `docs/ROADMAP.md`다. AI 추출·분류(Task 4)와 DB 저장(Task 5)은 아직 없다.
 
 ## 메신저 전략
 
@@ -34,7 +37,7 @@ Node.js, TypeScript, pnpm, Gmail API, Express (문자 수신 API), Ollama (qwen3
 
 Drizzle ORM 사용 여부는 Task 5(SQLite)에서 정한다. 설치는 각 Task에서 필요할 때 한다.
 
-현재 설치된 것은 `typescript`, `tsx`, `@types/node`, `postal-mime`(메일 MIME 파싱)이다. Gmail API와 OAuth는 라이브러리 없이 `fetch`로 호출한다. 나머지는 필요한 단계에서 설치한다.
+현재 설치된 것은 `typescript`, `tsx`, `@types/node`, `postal-mime`(메일 MIME 파싱), `express`·`@types/express`(문자 수신 서버), `zod`(입력 검증)이다. Gmail API와 OAuth는 라이브러리 없이 `fetch`로 호출한다. 나머지는 필요한 단계에서 설치한다.
 
 ## 설계 원칙
 
@@ -77,7 +80,7 @@ Gmail 인증이 지연되면 익명화한 샘플 이메일로 AI 분석을 먼�
 - **맥북이 켜져 있어야 한다.** Ollama와 서버를 맥북에서 돌리므로, 꺼지거나 잠자기면 수집과 자동 리포트가 멈춘다. 리포트는 수동 실행도 가능하다.
 - **같은 Wi-Fi에서만 문자 수집이 된다.** 서버는 `0.0.0.0`에 바인딩하고 Bearer Token으로 보호한다. 평문 HTTP이므로 **집의 개인 Wi-Fi 또는 개인 핫스팟에서만** 테스트하고 공용 Wi-Fi는 쓰지 않는다.
 - **단축어 주소.** 먼저 맥북의 `.local` 호스트명(`scutil --get LocalHostName`으로 확인, 예: `http://<이름>.local:3000`)을 쓴다. 아이폰에서 접근이 안 되면 맥북의 로컬 IP(`ipconfig getifaddr en0`)로 바꾼다. IP는 바뀔 수 있어 그때마다 단축어 주소를 고쳐야 한다.
-- **단축어 실패 확인.** 서버는 저장에 성공했을 때만 2xx를 응답한다. 단축어에서 응답 코드를 확인해 실패하면 아이폰에 알림을 띄우도록 설정한다.
+- **단축어 실패 확인.** 서버는 저장에 성공했을 때만 2xx와 `{"result":"saved"}`를 응답한다. 단축어는 상태 코드를 직접 읽기 어려워서 `result`가 `saved`가 아니면 아이폰에 알림을 띄우도록 설정한다. 서버 로그에는 문자 본문·발신자·토큰이 남지 않는다.
 - **Gmail 재인증이 필요할 수 있다.** OAuth 앱이 테스트 모드면 refresh token이 약 7일 뒤 만료된다. 그때는 `invalid_grant` 오류가 나며, 다시 인증해 `GMAIL_REFRESH_TOKEN`을 바꿔야 한다.
 - **잔액 결제는 자동으로 못 잡는다.** 카카오페이 충전 문자만 감지하므로, 이미 충전된 잔액으로 한 결제는 누락된다.
 
@@ -85,13 +88,14 @@ Gmail 인증이 지연되면 익명화한 샘플 이메일로 AI 분석을 먼�
 
 ```bash
 pnpm install
-pnpm start       # src/index.ts 실행
+pnpm start       # 문자 수신 서버 실행 (0.0.0.0:3000, 아이폰 단축어용 주소 출력)
 pnpm typecheck   # 타입 검사
-pnpm test        # 단위 테스트 (익명화 샘플 메일 파싱·필터)
+pnpm test        # 단위 테스트 (샘플 메일 파싱·필터, 문자 API 인증·검증·로그)
 pnpm gmail:auth  # Gmail OAuth 인증·재인증 (브라우저 필요)
 pnpm gmail:check # 실제 Gmail에서 주문 메일 조회 확인
+pnpm sms:token   # 문자 API 토큰 생성 → .env 저장 → 클립보드 복사 (--rotate: 새로 발급)
 ```
 
-Gmail 설정, 토큰 만료와 재인증은 `docs/gmail-setup.md`를 본다.
+Gmail 설정, 토큰 만료와 재인증은 `docs/gmail-setup.md`, 아이폰 단축어 연결과 요청 실패 점검은 `docs/sms-shortcut-setup.md`를 본다.
 
-인증 정보는 `.env.example`을 복사해 `.env`를 만들고 채운다. 문자 API 토큰은 직접 만든 긴 무작위 문자열을 쓴다 (32바이트 이상, 예: `openssl rand -hex 32`). `.env`는 Git에 포함되지 않는다.
+인증 정보는 `.env.example`을 복사해 `.env`를 만들고 채운다. 문자 API 토큰(`SMS_API_TOKEN`)은 `pnpm sms:token`이 32바이트 랜덤 값으로 만들어 넣는다. 토큰을 화면에 출력하지 않고 클립보드로만 넘긴다. `.env`는 Git에 포함되지 않는다.

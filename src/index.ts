@@ -1,3 +1,6 @@
-const message: string = "MoneyLog 시작";
+import { startSmsServer } from "./integrations/sms/server.ts";
 
-console.log(message);
+startSmsServer().catch((error: unknown) => {
+  console.error(error instanceof Error ? error.message : error);
+  process.exit(1);
+});
