@@ -14,9 +14,11 @@
 ## 현재 상태
 
 - **Gmail 연동(Task 2) 완료.** 실제 Gmail에서 쿠팡·네이버페이 결제 메일을 읽고 본문을 추출한다. 익명화 샘플 메일로 단위 테스트한다. 설정은 `docs/gmail-setup.md`.
-- **문자 수집 API(Task 3) 구현, 아이폰 실기기 전송 확인.** `pnpm start`로 맥북에서 Express 서버를 띄우면 아이폰 단축어가 `POST /sms`로 문자를 보낸다. Bearer Token 인증과 Zod 검증을 거쳐 원본을 `data/private/sms/inbox.jsonl`에 저장한다 (SQLite는 Task 5). 설정과 실패 점검은 `docs/sms-shortcut-setup.md`.
+- **문자 수집 API(Task 3) 구현, 아이폰 실기기 전송 확인.** `pnpm start`로 맥북에서 Express 서버를 띄우면 아이폰 단축어가 `POST /sms`로 문자를 보낸다. Bearer Token 인증과 Zod 검증을 거쳐 원본을 SQLite에 저장한 뒤 `{"result":"saved"}`로 답한다. 설정과 실패 점검은 `docs/sms-shortcut-setup.md`.
+- **AI 추출·분류(Task 4) 완료.** 로컬 Ollama(qwen3.5:9b)가 메일·문자에서 소비 정보를 뽑고, 금액은 원문에서 규칙으로 뽑은 후보와 교차 검증한다. 결제 확정(금액·유형)과 분류 상태(분류됨/미분류)는 따로 판단하며, 미분류 결제도 금액이 맞으면 확정 소비에 들어간다.
+- **SQLite 저장과 중복 방지(Task 5, 5-1) 구현.** 원본을 먼저 저장하고 응답한 뒤 AI 분석을 한 건씩 돌린다. AI가 실패해도 원본은 `failed`로 남고 서버 재시작 때나 `pnpm db:process`로 다시 처리한다. 같은 출처의 같은 입력은 AI 호출 전에 걸러내고(원본은 보존), 같은 결제의 메일·문자는 중복 후보(승인·주문 시각 기준 5분 이내 높음, 60분 이내 낮음)로 표시만 한다. 실제 Gmail 15건과 문자 2건으로 전체 흐름(수집 → AI 분석 → 저장 → 재수집 중복 방지)을 확인했다. 리포트에서 중복 후보를 어떻게 셀지는 PRD 9.1장(구현은 Task 8).
 
-진행 상황의 기준은 `docs/ROADMAP.md`다. AI 추출·분류(Task 4)와 DB 저장(Task 5)은 아직 없다.
+진행 상황의 기준은 `docs/ROADMAP.md`다. 디스코드 봇, 리포트, 스케줄러는 아직 없다.
 
 ## 메신저 전략
 
@@ -35,9 +37,9 @@
 
 Node.js, TypeScript, pnpm, Gmail API, Express (문자 수신 API), Ollama (qwen3.5:9b), Zod, SQLite, node-cron, Discord Bot, KakaoTalk Bot API (이후)
 
-Drizzle ORM 사용 여부는 Task 5(SQLite)에서 정한다. 설치는 각 Task에서 필요할 때 한다.
+SQLite는 Node 26 내장 `node:sqlite`를 쓴다. 테이블 4개와 쿼리 몇 개뿐이라 Drizzle ORM은 도입하지 않았다. 설치는 각 Task에서 필요할 때 한다.
 
-현재 설치된 것은 `typescript`, `tsx`, `@types/node`, `postal-mime`(메일 MIME 파싱), `express`·`@types/express`(문자 수신 서버), `zod`(입력 검증)이다. Gmail API와 OAuth는 라이브러리 없이 `fetch`로 호출한다. 나머지는 필요한 단계에서 설치한다.
+현재 설치된 것은 `typescript`, `tsx`, `@types/node`, `postal-mime`(메일 MIME 파싱), `express`·`@types/express`(문자 수신 서버), `zod`(입력 검증)이다. Gmail API, OAuth, Ollama는 라이브러리 없이 `fetch`로 호출한다. 나머지는 필요한 단계에서 설치한다.
 
 ## 설계 원칙
 
@@ -52,13 +54,25 @@ Drizzle ORM 사용 여부는 Task 5(SQLite)에서 정한다. 설치는 각 Task�
 
 ```
 src/
-├─ core/           핵심 로직 (분류, 요약). 외부 서비스를 모른다
-├─ integrations/   Gmail, Ollama, Discord/카카오 연동
+├─ core/           핵심 로직 (추출 검증, 금액·시각 규칙, 중복 판정). 외부 서비스를 모른다
+├─ integrations/   Gmail, Ollama, 문자 서버, SQLite(db/), 분석 큐(processing.ts)
 └─ index.ts        진입점
 data/
 ├─ samples/        가상 샘플 이메일·문자 (Git 포함)
-└─ private/        실제 이메일·문자 (Git 제외)
+└─ private/        실제 이메일·문자, SQLite DB (Git 제외)
+tests/fixtures/    익명화한 실제 메일·문자 샘플과 정답 (expected.json)
 ```
+
+## 데이터 저장 구조
+
+SQLite 파일 하나(`DATABASE_PATH`, 기본 `data/private/moneylog.db`, 권한 600)에 테이블 4개를 둔다. 상세는 `docs/PRD.md` 3.2, 7장.
+
+| 테이블 | 내용 |
+|---|---|
+| `raw_inputs` | 수집 원본 (문자 본문, 메일 원본 바이트·Gmail ID), 처리 상태(대기·처리·실패·중복 입력), 시도 횟수 |
+| `spending_events` | 원본당 AI 추출·교차 검증 결과 (이벤트 유형, 검증 금액, 카테고리, 결제 확정, 분류 상태, 시각) |
+| `duplicate_candidates` | 메일·문자 중복 후보 (가능성, 시각 차이, 비교한 시각 종류). 표시만 하고 지우지 않는다 |
+| `topup_payment_links` | 충전↔결제 다대다 연결 (사용자 응답으로만 기록, Task 9) |
 
 `data/`는 샘플 데이터를 만드는 단계(Task 1)에서 생성한다. 실제 이메일과 문자는 `data/private/`에만 둔다.
 
@@ -88,11 +102,15 @@ Gmail 인증이 지연되면 익명화한 샘플 이메일로 AI 분석을 먼�
 
 ```bash
 pnpm install
-pnpm start       # 문자 수신 서버 실행 (0.0.0.0:3000, 아이폰 단축어용 주소 출력)
+pnpm start       # 문자 수신 서버 실행 (0.0.0.0:3000, 아이폰 단축어용 주소 출력). 남은 분석 대기·실패 원본을 이어서 처리
 pnpm typecheck   # 타입 검사
-pnpm test        # 단위 테스트 (샘플 메일 파싱·필터, 문자 API 인증·검증·로그)
+pnpm test        # 단위 테스트 (메일 파싱, 문자 API, 금액·시각 규칙, 저장·중복 방지)
 pnpm gmail:auth  # Gmail OAuth 인증·재인증 (브라우저 필요)
-pnpm gmail:check # 실제 Gmail에서 주문 메일 조회 확인
+pnpm gmail:check # 실제 Gmail에서 주문 메일 조회 확인 (저장 안 함)
+pnpm gmail:sync  # 최근 14일 주문 메일을 DB에 저장하고 분석 (이미 저장한 메일은 건너뜀, --days N)
+pnpm db:process  # 대기·실패 원본 재처리 (Ollama 필요, 서버를 끈 상태에서만 실행)
+pnpm db:summary  # 저장된 소비 요약 (확정, 미분류, 미확인, 충전, 중복 후보, 결제 시각 미확인 건수·금액)
+pnpm ai:eval     # 익명화 샘플로 실제 Ollama 추출 정확도 측정
 pnpm sms:token   # 문자 API 토큰 생성 → .env 저장 → 클립보드 복사 (--rotate: 새로 발급)
 ```
 

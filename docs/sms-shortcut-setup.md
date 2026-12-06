@@ -74,7 +74,7 @@ iOS 버전에 따라 메뉴 이름이 조금 다를 수 있다.
 2026-12-06T12:31:00.000Z POST /sms 401 auth_invalid from 192.168.x.x 0ms
 ```
 
-`from` 뒤가 아이폰의 IP면 아이폰에서 온 요청이다. 저장된 원본은 `data/private/sms/inbox.jsonl`(Git 제외, 권한 600)에 한 줄에 한 건씩 쌓인다. SQLite 저장(Task 5) 전까지 쓰는 임시 저장소다.
+`from` 뒤가 아이폰의 IP면 아이폰에서 온 요청이다. 저장된 원본은 SQLite `data/private/moneylog.db`(Git 제외, 권한 600)의 `raw_inputs` 테이블에 쌓인다. 응답은 AI 분석을 기다리지 않는다. 같은 문자를 10분 안에 다시 보내면 `{"result":"saved","duplicate":true}`로 답하고(실패 알림 없음) 분석은 한 번만 한다.
 
 확인할 세 가지:
 
@@ -117,4 +117,4 @@ curl -i -X POST http://127.0.0.1:3000/sms -H "Authorization: Bearer $T" \
   -H 'Content-Type: application/json' -d '{"text":"[가상] 연결 테스트 1,000원"}'
 ```
 
-맥북에서는 되는데 아이폰에서만 안 되면 네트워크 문제(위 목록)다. 이 테스트로 쌓인 가상 기록은 `data/private/sms/inbox.jsonl`에서 지운다.
+맥북에서는 되는데 아이폰에서만 안 되면 네트워크 문제(위 목록)다. 이 테스트로 쌓인 가상 기록은 `sqlite3 data/private/moneylog.db`에서 `raw_inputs`(와 분석됐으면 `spending_events`)의 해당 행을 지운다.

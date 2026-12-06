@@ -10,7 +10,7 @@ export interface GmailOrderEmail {
   gmailId: string;
   // Gmail이 메일을 받은 시각 (수신 시각)
   receivedAt: string;
-  // 원본 RFC 822 바이트. 가공 결과가 틀려도 다시 처리할 수 있게 보존한다 (저장은 Task 5)
+  // 원본 RFC 822 바이트. 가공 결과가 틀려도 다시 처리할 수 있게 DB에 보존한다
   raw: Uint8Array;
   rule: OrderEmailRuleId;
   email: EmailMessage;
@@ -43,16 +43,21 @@ async function listMessageIds(accessToken: string, query: string, maxResults: nu
 }
 
 // 최근 days일 안에 받은 쿠팡·네이버페이 결제 메일을 가져온다.
-// 마지막으로 처리한 메일을 기억하는 증분 조회는 저장소가 생기는 Task 5에서 붙인다.
+// skip으로 이미 저장한 메시지 ID를 넘기면 본문을 다시 받지 않는다 (증분 조회)
 export async function fetchOrderEmails(
   config: GmailConfig,
-  options: { days: number; maxResults: number },
-): Promise<{ scanned: number; orders: GmailOrderEmail[] }> {
+  options: { days: number; maxResults: number; skip?: (gmailId: string) => boolean },
+): Promise<{ scanned: number; skipped: number; orders: GmailOrderEmail[] }> {
   const accessToken = await getAccessToken(config);
   const ids = await listMessageIds(accessToken, `newer_than:${options.days}d ${ORDER_SEARCH}`, options.maxResults);
 
   const orders: GmailOrderEmail[] = [];
+  let skipped = 0;
   for (const id of ids) {
+    if (options.skip?.(id)) {
+      skipped += 1;
+      continue;
+    }
     const message = await gmailGet<{ id: string; internalDate: string; raw: string }>(accessToken, `/messages/${id}?format=raw`);
     const raw = Buffer.from(message.raw, "base64url");
     const email = await parseEmail(raw);
@@ -60,5 +65,5 @@ export async function fetchOrderEmails(
     if (!rule) continue;
     orders.push({ gmailId: message.id, receivedAt: new Date(Number(message.internalDate)).toISOString(), raw, rule, email });
   }
-  return { scanned: ids.length, orders };
+  return { scanned: ids.length, skipped, orders };
 }

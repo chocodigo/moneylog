@@ -1,26 +1,38 @@
-import { mkdir, open } from "node:fs/promises";
-import { dirname } from "node:path";
+import { readFile } from "node:fs/promises";
+import type { DatabaseSync } from "node:sqlite";
+import type { DuplicateConfig } from "../../core/duplicates.ts";
 import type { SmsRecord } from "../../core/sms.ts";
+import { getRawInput, saveSms, type SaveRawResult } from "../db/repository.ts";
 
-// 실제 문자 원본은 Git 제외 폴더에만 둔다
-export const SMS_INBOX_PATH = "data/private/sms/inbox.jsonl";
+// Task 5 전까지 문자 원본을 덧붙이던 파일. 지우지 않고 SQLite로 한 번 옮겨 온다
+export const LEGACY_SMS_INBOX_PATH = "data/private/sms/inbox.jsonl";
 
 export interface SmsStore {
-  save(record: SmsRecord): Promise<void>;
+  // 원본이 디스크에 기록된 뒤에만 끝난다. 실패하면 throw
+  save(record: SmsRecord): Promise<SaveRawResult>;
 }
 
-// SQLite(Task 5) 전까지 쓰는 임시 저장소. 한 줄에 한 건씩 원본을 덧붙이고, 디스크 기록이 끝난 뒤에야 성공으로 본다
-export function createJsonlStore(path: string): SmsStore {
+export function createSqliteSmsStore(db: DatabaseSync, config?: DuplicateConfig): SmsStore {
   return {
     async save(record) {
-      await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-      const file = await open(path, "a", 0o600);
-      try {
-        await file.appendFile(`${JSON.stringify(record)}\n`, "utf8");
-        await file.sync();
-      } finally {
-        await file.close();
-      }
+      return saveSms(db, record, config);
     },
   };
+}
+
+// JSONL에 있던 문자를 같은 ID로 옮긴다. 이미 옮긴 ID는 건너뛰어 여러 번 실행해도 된다
+export async function importLegacyInbox(db: DatabaseSync, path = LEGACY_SMS_INBOX_PATH): Promise<number> {
+  const content = await readFile(path, "utf8").catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return "";
+    throw error;
+  });
+  let imported = 0;
+  for (const line of content.split("\n")) {
+    if (!line.trim()) continue;
+    const record = JSON.parse(line) as SmsRecord;
+    if (getRawInput(db, record.id)) continue;
+    saveSms(db, record);
+    imported += 1;
+  }
+  return imported;
 }

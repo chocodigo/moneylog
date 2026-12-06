@@ -10,8 +10,11 @@
     "test": "node --import tsx --test tests/*.test.ts",
     "gmail:auth": "tsx src/integrations/gmail/auth-cli.ts",
     "gmail:check": "tsx src/integrations/gmail/check-cli.ts",
+    "gmail:sync": "tsx src/integrations/gmail/sync-cli.ts",
     "sms:token": "tsx src/integrations/sms/token-cli.ts",
-    "ai:eval": "tsx src/integrations/ollama/eval-cli.ts"
+    "ai:eval": "tsx src/integrations/ollama/eval-cli.ts",
+    "db:process": "tsx src/integrations/db/cli.ts process",
+    "db:summary": "tsx src/integrations/db/cli.ts summary"
   },
   "devEngines": {
     "packageManager": {

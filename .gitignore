@@ -1,7 +1,7 @@
 node_modules/
 dist/
 
-# 인증 정보
+# 인증 정보 (.env.example은 값 없는 설명 파일이라 추적한다)
 .env
 .env.*
 !.env.example
@@ -10,19 +10,15 @@ client_secret*.json
 token.json
 *.pem
 
-# 실제 이메일 데이터 (data/samples/ 에는 가상 샘플만 둔다)
+# 실제 이메일·문자 데이터와 DB (data/samples/ 에는 가상 샘플만 둔다)
 data/private/
 
-# 사용자 검토 전 익명화 샘플. 검토 후 expected.json의 anonymized를 true로 바꾸고 이 블록을 지운다
-tests/fixtures/emails/
-tests/fixtures/sms/*.txt
-tests/fixtures/sms/expected.json
-tests/fixtures/pairs/expected.json
-
-# DB
+# DB. WAL 모드는 같은 폴더에 -wal, -shm 파일을 만들고 여기에도 실제 데이터가 들어간다
 *.db
+*.db-wal
+*.db-shm
+*.db-journal
 *.sqlite
 *.sqlite3
 
 .DS_Store
-.env.example

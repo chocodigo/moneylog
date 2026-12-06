@@ -1,0 +1,56 @@
+{
+  "schema_version": 2,
+  "description": "같은 결제의 이메일·문자 쌍 (PRD 7장). 두 원본 모두 보존되고, 후보 표시만 하며 확정 합계와 구분해 집계한다.",
+  "time_rule": { "high_max_minutes": 5, "low_max_minutes": 60 },
+  "pairs": [
+    {
+      "pair_id": "P1",
+      "email": "emails/01-nicepg.eml",
+      "sms": "sms/sms-04.txt",
+      "paid_amount": 18540,
+      "merchant_normalized": "쿠팡",
+      "compared_time_kind": "승인",
+      "email_time": "2026-12-06T12:34:24+09:00",
+      "sms_time": "2026-12-06T12:34:00+09:00",
+      "time_gap_minutes": 0,
+      "likelihood": "높음",
+      "notes": "메일 Date 헤더(12:47:48)로 비교하면 13분 차이로 '낮음'이 된다. 본문 결제일시를 써야 한다. 차이 24초를 분 단위로 내림해 0분."
+    },
+    {
+      "pair_id": "P2",
+      "email": "emails/02-easypay.eml",
+      "sms": "sms/sms-02.txt",
+      "paid_amount": 7950,
+      "merchant_normalized": "쿠팡",
+      "compared_time_kind": "승인",
+      "email_time": "2026-12-06T14:42:00+09:00",
+      "sms_time": "2026-12-06T14:42:00+09:00",
+      "time_gap_minutes": 0,
+      "likelihood": "높음",
+      "notes": "메일 금액 라벨이 '상품금액'이다."
+    },
+    {
+      "pair_id": "P3",
+      "email": "emails/05-kcp.eml",
+      "sms": "sms/sms-03.txt",
+      "paid_amount": 17300,
+      "merchant_normalized": "쿠팡",
+      "compared_time_kind": "승인",
+      "email_time": "2026-12-06T14:41:00+09:00",
+      "sms_time": "2026-12-06T14:41:00+09:00",
+      "time_gap_minutes": 0,
+      "likelihood": "높음",
+      "notes": ""
+    }
+  ],
+  "not_pairs": [
+    { "a": "sms/sms-02.txt", "b": "sms/sms-03.txt", "reason": "같은 출처(문자)끼리이고 금액도 다름" },
+    { "a": "emails/02-easypay.eml", "b": "sms/sms-03.txt", "reason": "1분 차이 같은 가맹점이지만 금액이 다름 (7,950 vs 17,300)" },
+    { "a": "emails/05-kcp.eml", "b": "sms/sms-02.txt", "reason": "1분 차이 같은 가맹점이지만 금액이 다름 (17,300 vs 7,950)" }
+  ],
+  "normalization_required": [
+    "'(주)' 제거: 쿠팡(주) → 쿠팡",
+    "괄호 속 결제수단 표기 제거: 쿠팡(쿠페이) → 쿠팡 (PRD 7장 정규화 규칙. 없으면 메일 '쿠팡(주)'와 문자 '쿠팡(쿠페이)'가 다른 P1·P2는 후보로 안 잡힘. P3는 양쪽 다 '쿠팡(쿠페이)'라 이 규칙 없이도 성립)",
+    "접미어가 붙은 다른 가맹점은 합치지 않음: 쿠팡이츠 ≠ 쿠팡"
+  ]
+}

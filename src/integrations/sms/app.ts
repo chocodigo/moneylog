@@ -18,6 +18,8 @@ type ErrorCode =
 export interface SmsAppOptions {
   token: string;
   store: SmsStore;
+  // 원본 저장이 끝나고 응답을 보낸 뒤 부른다 (AI 분석 큐). 응답은 분석을 기다리지 않는다
+  onSaved?: (id: string) => void;
   // 문자 본문, 발신자, 토큰은 로그에 넘기지 않는다. 상태와 길이 같은 메타데이터만 남긴다
   log?: (line: string) => void;
   now?: () => Date;
@@ -44,7 +46,7 @@ function fail(res: Response, status: number, error: ErrorCode, extra: Record<str
   res.status(status).json({ result: "error", error, ...extra });
 }
 
-export function createSmsApp({ token, store, log = console.log, now = () => new Date() }: SmsAppOptions): Express {
+export function createSmsApp({ token, store, onSaved, log = console.log, now = () => new Date() }: SmsAppOptions): Express {
   const app = express();
   app.disable("x-powered-by");
   const expectedDigest = digest(token);
@@ -92,15 +94,19 @@ export function createSmsApp({ token, store, log = console.log, now = () => new 
       sender: parsed.data.sender?.trim() || null,
       text: parsed.data.text,
     };
+    let saved: Awaited<ReturnType<SmsStore["save"]>>;
     try {
-      await store.save(record);
+      saved = await store.save(record);
     } catch (error) {
       res.locals.detail = (error as NodeJS.ErrnoException).code ?? "unknown";
       return fail(res, 500, "store_failed");
     }
+    // 재전송된 같은 문자도 원본 행은 저장됐으므로 saved다. 단축어가 실패 알림을 띄우지 않게 하고, AI 분석만 건너뛴다
+    const duplicate = saved.duplicateOf !== null;
     res.locals.outcome = "saved";
-    res.locals.detail = `text ${record.text.length}자 sender ${record.sender ? "있음" : "없음"}`;
-    res.status(201).json({ result: "saved", id: record.id, receivedAt: record.receivedAt });
+    res.locals.detail = `text ${record.text.length}자 sender ${record.sender ? "있음" : "없음"}${duplicate ? " 중복입력" : ""}`;
+    res.status(201).json({ result: "saved", id: record.id, receivedAt: record.receivedAt, duplicate });
+    if (!duplicate) onSaved?.(record.id);
   });
 
   app.use((_req, res) => fail(res, 404, "not_found"));

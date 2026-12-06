@@ -1,13 +1,15 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isStrongToken, type SmsRecord } from "../src/core/sms.ts";
 import { createSmsApp } from "../src/integrations/sms/app.ts";
-import { createJsonlStore, type SmsStore } from "../src/integrations/sms/store.ts";
+import { createSqliteSmsStore, type SmsStore } from "../src/integrations/sms/store.ts";
+import { openDatabase } from "../src/integrations/db/database.ts";
+import type { DatabaseSync } from "node:sqlite";
 
 const TOKEN = "a".repeat(64);
 // 가상 문자. 로그에 이 값이 하나라도 나오면 개인정보 노출로 본다
@@ -15,12 +17,14 @@ const FAKE_SMS = "[Web발신] 테스트카드 승인 홍*동 12,345원 일시불
 const FAKE_SENDER = "SENDER-SENTINEL-0000";
 
 let dir: string;
-let inbox: string;
+let db: DatabaseSync;
 const logs: string[] = [];
 const servers: Server[] = [];
+// 응답 뒤에 AI 분석 큐로 넘긴 원본 ID
+const queued: string[] = [];
 
 async function listen(store: SmsStore): Promise<string> {
-  const server = createSmsApp({ token: TOKEN, store, log: (line) => logs.push(line) }).listen(0, "127.0.0.1");
+  const server = createSmsApp({ token: TOKEN, store, onSaved: (id) => queued.push(id), log: (line) => logs.push(line) }).listen(0, "127.0.0.1");
   await new Promise((resolve) => server.once("listening", resolve));
   servers.push(server);
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -30,12 +34,13 @@ let baseUrl: string;
 
 before(async () => {
   dir = await mkdtemp(join(tmpdir(), "moneylog-sms-"));
-  inbox = join(dir, "sms", "inbox.jsonl");
-  baseUrl = await listen(createJsonlStore(inbox));
+  db = openDatabase(join(dir, "private", "test.db"));
+  baseUrl = await listen(createSqliteSmsStore(db));
 });
 
 after(async () => {
   for (const server of servers) server.close();
+  db.close();
   await rm(dir, { recursive: true, force: true });
 });
 
@@ -48,19 +53,48 @@ function post(body: string, headers: Record<string, string> = {}, path = "/sms")
 }
 
 async function storedRecords(): Promise<SmsRecord[]> {
-  const content = await readFile(inbox, "utf8").catch(() => "");
-  return content.split("\n").filter(Boolean).map((line) => JSON.parse(line) as SmsRecord);
+  return db.prepare("SELECT id, received_at AS receivedAt, sender, text FROM raw_inputs WHERE source = 'sms' ORDER BY created_at").all().map((row) => ({ ...row }) as unknown as SmsRecord);
 }
 
 test("정상 요청은 원본을 저장한 뒤 201과 result: saved를 돌려준다", async () => {
   const response = await post(JSON.stringify({ text: FAKE_SMS, sender: ` ${FAKE_SENDER} ` }));
   assert.equal(response.status, 201);
-  const body = (await response.json()) as { result: string; id: string; receivedAt: string };
+  const body = (await response.json()) as { result: string; id: string; receivedAt: string; duplicate: boolean };
   assert.equal(body.result, "saved");
+  assert.equal(body.duplicate, false);
 
   const records = await storedRecords();
   assert.equal(records.length, 1);
   assert.deepEqual(records[0], { id: body.id, receivedAt: body.receivedAt, sender: FAKE_SENDER, text: FAKE_SMS });
+  assert.deepEqual(queued, [body.id]);
+});
+
+test("같은 문자를 다시 보내면 원본은 저장하고 saved로 답하되 AI 분석 큐에는 넣지 않는다", async () => {
+  const before = queued.length;
+  const response = await post(JSON.stringify({ text: FAKE_SMS, sender: FAKE_SENDER }));
+  assert.equal(response.status, 201);
+  const body = (await response.json()) as { result: string; id: string; duplicate: boolean };
+  assert.deepEqual([body.result, body.duplicate], ["saved", true]);
+  const row = db.prepare("SELECT status, duplicate_of FROM raw_inputs WHERE id = ?").get(body.id) as { status: string; duplicate_of: string };
+  assert.equal(row.status, "duplicate");
+  assert.equal(row.duplicate_of, (await storedRecords())[0]!.id);
+  assert.equal(queued.length, before);
+});
+
+test("응답은 AI 분석을 기다리지 않는다", async () => {
+  // 분석이 끝나지 않는 상황: onSaved가 영원히 끝나지 않는 작업을 시작해도 응답은 바로 온다
+  const server = createSmsApp({ token: TOKEN, store: createSqliteSmsStore(db), onSaved: () => void new Promise(() => {}), log: () => {} }).listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  servers.push(server);
+  const response = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/sms`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${TOKEN}` },
+    body: JSON.stringify({ text: "가상 문자 분석 대기" }),
+    signal: AbortSignal.timeout(2000),
+  });
+  assert.equal(response.status, 201);
+  const row = db.prepare("SELECT status FROM raw_inputs WHERE text = ?").get("가상 문자 분석 대기") as { status: string };
+  assert.equal(row.status, "pending");
 });
 
 test("발신자 없이 본문만 와도 저장한다", async () => {

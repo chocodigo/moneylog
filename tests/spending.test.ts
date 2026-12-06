@@ -97,6 +97,7 @@ test("결제금액이 맞고 카테고리가 있으면 확정, 합계에 포함"
     llm({ merchant: "스타벅스", paid_amount: 12500, category: "식비" }),
   );
   assert.equal(record.confirmation, "확정");
+  assert.equal(record.classification, "분류됨");
   assert.equal(record.countsTowardConfirmedTotal, true);
   assert.equal(record.amount, 12500);
 });
@@ -166,14 +167,30 @@ test("원문에 없는 가맹점·상품은 버리고, 띄어쓰기만 다르면
   assert.equal(spaced.merchant, "쿠팡(쿠페이)");
 });
 
-test("상품 정보 없이 기타로 분류하면 분류 실패로 보고 미확인", () => {
+test("상품 정보 없이 기타로 분류하면 미분류지만, 금액이 맞으면 결제 확정이고 합계에 포함", () => {
   const record = finalizeExtraction(
     sms("[카카오뱅크]\n출금 7,950원\n쿠팡(쿠페이)"),
     llm({ merchant: "쿠팡(쿠페이)", paid_amount: 7950, category: "기타" }),
   );
   assert.equal(record.category, null);
+  assert.equal(record.classification, "미분류");
+  assert.equal(record.confirmation, "확정");
+  assert.equal(record.countsTowardConfirmedTotal, true);
+});
+
+test("미분류 결제도 금액 검증에 실패하면 미확인, 합계 제외", () => {
+  const record = finalizeExtraction(
+    sms("[카카오뱅크]\n출금 7,950원\n쿠팡(쿠페이)"),
+    llm({ merchant: "쿠팡(쿠페이)", paid_amount: 7590 }),
+  );
+  assert.equal(record.classification, "미분류");
   assert.equal(record.confirmation, "미확인");
-  assert.ok(record.unconfirmedReasons.includes("카테고리 판단 근거 없음"));
+  assert.equal(record.countsTowardConfirmedTotal, false);
+});
+
+test("결제가 아닌 이벤트는 분류 상태가 없다", () => {
+  const topUp = finalizeExtraction(sms("[카카오페이] 카카오페이머니 50,000원 충전 완료"), llm({ event_type: "TOP_UP", paid_amount: 50000 }));
+  assert.equal(topUp.classification, null);
 });
 
 test("AI 응답 오류면 판별 불가·미확인이고 규칙 기반 값은 남긴다", () => {

@@ -16,6 +16,7 @@ interface Expected {
   merchant: string | null;
   paid_amount: number | null;
   category: string | null;
+  classification: string | null;
   confirmation: string;
   counts_toward_confirmed_total: boolean;
   times: { approved_at?: string | null; ordered_at?: string | null };
@@ -42,7 +43,7 @@ function sameTime(a: string | null | undefined, b: string | null | undefined): b
 // 추출: 원문에서 값을 정확히 뽑았는가 / 분류: 이벤트 유형과 카테고리를 맞췄는가 / 상태: 확정·합계 포함 여부
 const EXTRACTION_FIELDS = ["merchant", "paid_amount", "approved_at", "ordered_at"] as const;
 const CLASSIFICATION_FIELDS = ["event_type", "category"] as const;
-const STATUS_FIELDS = ["confirmation", "counts_toward_confirmed_total"] as const;
+const STATUS_FIELDS = ["classification", "confirmation", "counts_toward_confirmed_total"] as const;
 type Field = (typeof EXTRACTION_FIELDS)[number] | (typeof CLASSIFICATION_FIELDS)[number] | (typeof STATUS_FIELDS)[number];
 
 function compare(record: SpendingRecord, expected: Expected): Record<Field, { ok: boolean; got: unknown; want: unknown }> {
@@ -55,6 +56,7 @@ function compare(record: SpendingRecord, expected: Expected): Record<Field, { ok
     ordered_at: [record.times.orderedAt, expected.times.ordered_at ?? null],
     event_type: [record.eventType, expected.event_type],
     category: [record.category, expected.category],
+    classification: [record.classification, expected.classification],
     confirmation: [record.confirmation, expected.confirmation],
     counts_toward_confirmed_total: [record.countsTowardConfirmedTotal, expected.counts_toward_confirmed_total],
   };
@@ -96,14 +98,14 @@ async function main() {
   for (const { sample, source } of cases) {
     const { record, durationMs } = await analyzeSpending(source, options);
     const fields = compare(record, sample.expected);
-    // 06-forwarded의 합계 제외는 입력 중복 방지(Task 5) 몫이라 이번 단계 채점에서 뺀다
+    // 06-forwarded의 합계 제외는 저장 단계의 입력 중복 방지(src/integrations/db) 몫이라 추출 채점에서 뺀다
     const skipped: Field[] = sample.same_input_as ? ["counts_toward_confirmed_total"] : [];
     const failed = (Object.keys(fields) as Field[]).filter((f) => !fields[f].ok && !skipped.includes(f));
     results.push({ id: sample.id, durationMs, failed, skipped, fields, record });
 
     console.log(`${failed.length === 0 ? "PASS" : "FAIL"} ${sample.id.padEnd(13)} ${String(durationMs).padStart(6)}ms  ${record.eventType} ${record.merchant ?? "-"} ${record.amount ?? `(${record.llmAmount ?? "-"}, ${record.amountStatus})`} ${record.category ?? "-"} ${record.confirmation}`);
     for (const f of failed) console.log(`     ${f}: got ${JSON.stringify(fields[f].got)}, want ${JSON.stringify(fields[f].want)}`);
-    if (skipped.length) console.log(`     (채점 제외: ${skipped.join(", ")} — 입력 중복 방지는 Task 5)`);
+    if (skipped.length) console.log(`     (채점 제외: ${skipped.join(", ")} — 입력 중복 방지는 저장 단계)`);
   }
 
   const rate = (fields: readonly Field[]) => {

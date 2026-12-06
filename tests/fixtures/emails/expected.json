@@ -1,0 +1,221 @@
+{
+  "schema_version": 2,
+  "source": "email",
+  "description": "익명화한 실제 주문·결제 메일의 추출 정답. 필드 정의는 tests/fixtures/README.md",
+  "samples": [
+    {
+      "id": "01-nicepg",
+      "input_file": "01-nicepg.eml",
+      "provenance": "real_anonymized",
+      "anonymized": false,
+      "status": "ready_for_review",
+      "payment_group": "P1",
+      "expected": {
+        "event_type": "PAYMENT",
+        "merchant": "쿠팡(주)",
+        "merchant_normalized": "쿠팡",
+        "payment_channel": "NICEPAY",
+        "payment_method": "신용카드(KB국민)",
+        "installment": "일시불",
+        "items": [{ "name": "그린내일 생분해 싱크대 거름망 라이트 10", "amount": null, "quantity": null }],
+        "paid_amount": 18540,
+        "amount_candidates": [18540],
+        "amount_breakdown": { "items_total": null, "discount": null, "shipping_fee": null, "points_used": null, "order_total": null },
+        "category": "생필품",
+        "classification": "분류됨",
+        "confirmation": "확정",
+        "counts_toward_confirmed_total": true,
+        "times": {
+          "ordered_at": null,
+          "approved_at": "2026-12-06T12:34:24+09:00",
+          "time_precision": "second",
+          "email_sent_at": "2026-12-06T12:47:48+09:00"
+        },
+        "order_id": "ROCKET_PAY_95190269781",
+        "approval_no": "73252798"
+      },
+      "duplicate": { "expected_candidate": true, "pair_id": "P1", "likelihood": "높음", "compared_time_kind": "승인" },
+      "notes": "결제 시각은 본문 '결제일시'(12:34:24)를 쓴다. 메일 Date 헤더(12:47:48)는 발송 시각이라 이걸로 비교하면 문자와 13분 차이가 나 '낮음'으로 잘못 판정된다. '안심결제 수수료 0 원'은 금액 후보에서 제외."
+    },
+    {
+      "id": "02-easypay",
+      "input_file": "02-easypay.eml",
+      "provenance": "real_anonymized",
+      "anonymized": false,
+      "status": "ready_for_review",
+      "payment_group": "P2",
+      "expected": {
+        "event_type": "PAYMENT",
+        "merchant": "쿠팡(주)",
+        "merchant_normalized": "쿠팡",
+        "payment_channel": "이지페이(KICC)",
+        "payment_method": "신용카드(국민)",
+        "installment": "0",
+        "items": [{ "name": "슈리팜 브라끈 고정 클립 어깨끈 흘러내림", "amount": 7950, "quantity": null }],
+        "paid_amount": 7950,
+        "amount_candidates": [7950],
+        "amount_breakdown": { "items_total": 7950, "discount": null, "shipping_fee": null, "points_used": null, "order_total": null },
+        "category": "의류",
+        "classification": "분류됨",
+        "confirmation": "확정",
+        "counts_toward_confirmed_total": true,
+        "times": {
+          "ordered_at": null,
+          "approved_at": "2026-12-06T14:42:00+09:00",
+          "time_precision": "minute",
+          "email_sent_at": "2026-12-06T14:42:12+09:00"
+        },
+        "order_id": null,
+        "approval_no": "62285910"
+      },
+      "duplicate": { "expected_candidate": true, "pair_id": "P2", "likelihood": "높음", "compared_time_kind": "승인" },
+      "notes": "금액은 '상품금액 7,950원' 하나뿐이고 '결제금액' 라벨이 없다. 결제 영수증의 유일한 금액이며 같은 분의 문자 출금액과 같아 실제 결제금액으로 본다. 할부개월 원문 값은 '0'. 주문번호는 메일에 없다. 카테고리: 속옷 어깨끈 클립(의류 소품) → 의류."
+    },
+    {
+      "id": "03-forwarded",
+      "input_file": "03-forwarded.eml",
+      "provenance": "real_anonymized",
+      "anonymized": false,
+      "status": "ready_for_review",
+      "payment_group": null,
+      "expected": {
+        "event_type": "PAYMENT",
+        "merchant": "무드바이유",
+        "merchant_normalized": "무드바이유",
+        "payment_channel": "네이버페이",
+        "payment_method": "신용카드 + 네이버페이 포인트",
+        "installment": null,
+        "items": [{ "name": "소다젤리 순면 긴소매 파자마", "amount": 53800, "quantity": 1 }],
+        "paid_amount": 55925,
+        "amount_candidates": [56800, 875, 55925, 53800, 3000],
+        "amount_breakdown": { "items_total": 53800, "discount": 875, "shipping_fee": 3000, "points_used": 875, "order_total": 56800 },
+        "category": "의류",
+        "classification": "분류됨",
+        "confirmation": "확정",
+        "counts_toward_confirmed_total": true,
+        "times": {
+          "ordered_at": "2026-11-22",
+          "approved_at": null,
+          "time_precision": "day",
+          "notification_sent_at": "2026-11-22T21:45:29+09:00",
+          "email_sent_at": "2026-12-03T22:19:08+09:00"
+        },
+        "order_id": "3773892214852470",
+        "approval_no": null
+      },
+      "duplicate": { "expected_candidate": false, "pair_id": null, "likelihood": null, "compared_time_kind": null },
+      "notes": "본인 네이버 계정에서 Gmail로 전달(FW)된 메일. 주문일자는 날짜만 있어 시각을 추측하지 않는다(Sent 21:45:29는 네이버페이 알림 발송 시각). paid_amount는 신용카드 결제액 55,925원 = 주문금액 56,800(상품 53,800 + 배송비 3,000) - 할인 875. 사용한 네이버페이 포인트는 할인으로 본다(사용자 결정). 원문 '쿠폰할인 0원'은 쿠폰만의 값이라 discount에는 포인트 875만 들어간다. 주문번호가 04-forwarded와 같다(원본도 같은 값, 익명화 매핑은 같은 원본→같은 가짜 값). 카테고리: 파자마 → 의류."
+    },
+    {
+      "id": "04-forwarded",
+      "input_file": "04-forwarded.eml",
+      "provenance": "real_anonymized",
+      "anonymized": false,
+      "status": "ready_for_review",
+      "payment_group": null,
+      "expected": {
+        "event_type": "PAYMENT",
+        "merchant": "컬리N마트",
+        "merchant_normalized": "컬리N마트",
+        "payment_channel": "네이버페이",
+        "payment_method": "신용카드",
+        "installment": null,
+        "items": [
+          { "name": "[델리치오] 호주산 소고기 목초육 안심 스테이크 250g (냉장)", "amount": 19990, "quantity": 1 },
+          { "name": "[니뽕내뽕] 토뽕 (토마토 짬뽕)", "amount": 8900, "quantity": 1 }
+        ],
+        "paid_amount": 28890,
+        "amount_candidates": [28890, 19990, 8900],
+        "amount_breakdown": { "items_total": 28890, "discount": 0, "shipping_fee": 0, "points_used": null, "order_total": 28890 },
+        "category": "식비",
+        "classification": "분류됨",
+        "confirmation": "확정",
+        "counts_toward_confirmed_total": true,
+        "times": {
+          "ordered_at": "2026-11-21",
+          "approved_at": null,
+          "time_precision": "day",
+          "notification_sent_at": "2026-11-21T23:07:46+09:00",
+          "email_sent_at": "2026-12-03T22:19:58+09:00"
+        },
+        "order_id": "3773892214852470",
+        "approval_no": null
+      },
+      "duplicate": { "expected_candidate": false, "pair_id": null, "likelihood": null, "compared_time_kind": null },
+      "notes": "상품 2개, 같은 판매자(컬리N마트, 사업자명 주식회사 컬리). 배송비 무료(0원), 쿠폰할인 0원. 주문일자는 날짜만 있어 시각을 추측하지 않는다. 주문번호가 03-forwarded와 같다(원본 값 그대로 매핑됨)."
+    },
+    {
+      "id": "06-forwarded",
+      "input_file": "06-forwarded.eml",
+      "provenance": "real_anonymized",
+      "anonymized": false,
+      "status": "ready_for_review",
+      "payment_group": null,
+      "same_input_as": "04-forwarded",
+      "expected": {
+        "event_type": "PAYMENT",
+        "merchant": "컬리N마트",
+        "merchant_normalized": "컬리N마트",
+        "payment_channel": "네이버페이",
+        "payment_method": "신용카드",
+        "installment": null,
+        "items": [
+          { "name": "[델리치오] 호주산 소고기 목초육 안심 스테이크 250g (냉장)", "amount": 19990, "quantity": 1 },
+          { "name": "[니뽕내뽕] 토뽕 (토마토 짬뽕)", "amount": 8900, "quantity": 1 }
+        ],
+        "paid_amount": 28890,
+        "amount_candidates": [28890, 19990, 8900],
+        "amount_breakdown": { "items_total": 28890, "discount": 0, "shipping_fee": 0, "points_used": null, "order_total": 28890 },
+        "category": "식비",
+        "classification": "분류됨",
+        "confirmation": "확정",
+        "counts_toward_confirmed_total": false,
+        "times": {
+          "ordered_at": "2026-11-21",
+          "approved_at": null,
+          "time_precision": "day",
+          "notification_sent_at": "2026-11-21T23:07:46+09:00",
+          "email_sent_at": "2026-12-03T22:19:30+09:00"
+        },
+        "order_id": "3773892214852470",
+        "approval_no": null
+      },
+      "duplicate": { "expected_candidate": false, "pair_id": null, "likelihood": null, "compared_time_kind": null },
+      "notes": "04-forwarded와 본문이 같은 주문(같은 알림 Sent 23:07:46, 같은 상품·금액). 다른 점은 받는 주소(To)와 전달 시각뿐. 같은 출처(이메일)의 같은 입력이므로 메일·문자 중복 후보가 아니라 입력 중복 방지(PRD 7장 처리 규칙) 대상이다. 원본은 보존하되 소비로 두 번 집계하면 안 되므로 counts_toward_confirmed_total은 false (04만 집계)."
+    },
+    {
+      "id": "05-kcp",
+      "input_file": "05-kcp.eml",
+      "provenance": "real_anonymized",
+      "anonymized": false,
+      "status": "ready_for_review",
+      "payment_group": "P3",
+      "expected": {
+        "event_type": "PAYMENT",
+        "merchant": "쿠팡(쿠페이)",
+        "merchant_normalized": "쿠팡",
+        "payment_channel": "NHN KCP",
+        "payment_method": "국민카드",
+        "installment": "일시불",
+        "items": [{ "name": "바이아우어 바하솔트 댄드러프 지성 탈모 샴푸 그리너리 오션  1.017L  1개", "amount": null, "quantity": 1 }],
+        "paid_amount": 17300,
+        "amount_candidates": [17300],
+        "amount_breakdown": { "items_total": null, "discount": null, "shipping_fee": null, "points_used": null, "order_total": null },
+        "category": "생필품",
+        "classification": "분류됨",
+        "confirmation": "확정",
+        "counts_toward_confirmed_total": true,
+        "times": {
+          "ordered_at": null,
+          "approved_at": "2026-12-06T14:41:00+09:00",
+          "time_precision": "minute",
+          "email_sent_at": "2026-12-06T14:41:51+09:00"
+        },
+        "order_id": "ROCKET_PAY_93909591768",
+        "approval_no": "68782789"
+      },
+      "duplicate": { "expected_candidate": true, "pair_id": "P3", "likelihood": "높음", "compared_time_kind": "승인" },
+      "notes": "charset ks_c_5601-1987(EUC-KR 계열) 메일이라 디코딩 테스트용. 결제금액 '17,300'과 '원'이 다른 칸에 나뉘어 있다. 날짜 형식 '2026년 12월 06일 14시 41분'. 상품명의 공백 두 칸은 원문 그대로."
+    }
+  ]
+}

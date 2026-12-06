@@ -2,9 +2,12 @@ import { execFile } from "node:child_process";
 import { networkInterfaces } from "node:os";
 import { promisify } from "node:util";
 import { isStrongToken } from "../../core/sms.ts";
-import { loadEnv } from "../env.ts";
+import { openDatabase } from "../db/database.ts";
+import { databasePathFromEnv, duplicateConfigFromEnv, loadEnv } from "../env.ts";
+import { extractWithOllama, ollamaOptionsFromEnv } from "../ollama/client.ts";
+import { createProcessor } from "../processing.ts";
 import { createSmsApp } from "./app.ts";
-import { createJsonlStore, SMS_INBOX_PATH } from "./store.ts";
+import { createSqliteSmsStore, importLegacyInbox } from "./store.ts";
 
 export function readSmsServerConfig(): { host: string; port: number; token: string } {
   const host = process.env.HOST || "0.0.0.0";
@@ -35,7 +38,13 @@ async function shortcutUrls(port: number): Promise<string[]> {
 export async function startSmsServer(): Promise<void> {
   loadEnv();
   const { host, port, token } = readSmsServerConfig();
-  const app = createSmsApp({ token, store: createJsonlStore(SMS_INBOX_PATH) });
+  const databasePath = databasePathFromEnv();
+  const db = openDatabase(databasePath);
+  const config = duplicateConfigFromEnv();
+  const imported = await importLegacyInbox(db);
+  const ollama = ollamaOptionsFromEnv();
+  const processor = createProcessor(db, { extract: (source) => extractWithOllama(source, ollama), model: ollama.model, config });
+  const app = createSmsApp({ token, store: createSqliteSmsStore(db, config), onSaved: (id) => void processor.enqueue(id) });
 
   const server = app.listen(port, host);
   await new Promise<void>((resolve, reject) => {
@@ -43,14 +52,19 @@ export async function startSmsServer(): Promise<void> {
     server.once("error", reject);
   });
 
-  console.log(`MoneyLog 문자 수신 서버: ${host}:${port}, 저장 위치 ${SMS_INBOX_PATH}`);
+  console.log(`MoneyLog 문자 수신 서버: ${host}:${port}, 저장 위치 ${databasePath}`);
+  if (imported > 0) console.log(`이전 JSONL 문자 ${imported}건을 DB로 옮겼습니다 (원래 파일은 그대로 둡니다).`);
   if (host === "127.0.0.1" || host === "localhost") console.log("HOST가 이 맥북 전용이라 아이폰에서는 접속할 수 없습니다. 0.0.0.0으로 바꾸세요.");
   console.log("아이폰 단축어 주소 (같은 Wi-Fi):");
   for (const url of await shortcutUrls(port)) console.log(`  ${url}`);
   console.log("평문 HTTP입니다. 집의 개인 Wi-Fi나 개인 핫스팟에서만 켜 두고, 다른 네트워크에서는 끄세요 (Ctrl+C).\n");
 
+  // 서버가 꺼져 있는 동안 남은 대기·실패 원본을 이어서 처리한다
+  void processor.enqueueBacklog();
+
   process.once("SIGINT", () => {
     server.close();
+    db.close();
     console.log("\n서버를 종료했습니다.");
   });
 }

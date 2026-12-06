@@ -76,8 +76,9 @@ tests/fixtures/
 | `expected.amount_candidates` | 원문의 결제 관련 금액 전체(0원·잔액 제외). LLM 금액이 여기 없으면 미확인 (PRD 6장) |
 | `expected.amount_breakdown` | `items_total`(상품금액), `discount`(쿠폰·포인트 사용 등 할인 합계), `shipping_fee`, `points_used`(할인 중 포인트 사용분), `order_total`(주문금액). 원문에 없으면 null |
 | `expected.category` | PRD 5.1 카테고리 중 하나, 판단 근거가 없으면 null |
-| `expected.confirmation` | 확정 / 미확인 (category가 null이거나 UNKNOWN이면 미확인, PRD 5.2) |
-| `expected.counts_toward_confirmed_total` | PAYMENT이면서 확정일 때만 true |
+| `expected.classification` | PAYMENT만: 분류됨 / 미분류(category null). 그 외 이벤트는 null (PRD 5.2) |
+| `expected.confirmation` | 결제 확정 여부. 확정 / 미확인 (금액 검증 실패, UNKNOWN, TOP_UP이면 미확인. 카테고리와는 무관, PRD 5.2) |
+| `expected.counts_toward_confirmed_total` | PAYMENT이면서 확정일 때만 true (미분류도 포함). 같은 출처 입력 중복(`same_input_as`)은 false |
 | `expected.times` | `ordered_at`, `approved_at` (ISO 8601 +09:00, 날짜만 있으면 날짜만), `time_precision`(second/minute/day), 메일은 `email_sent_at`(Date 헤더, 결제 시각 아님), 문자는 `year_source`(문자에 연도가 없어 수신 시각에서 가져옴) |
 | `expected.order_id`, `approval_no` | 익명화된 주문·승인번호 (입력 중복 방지 확인용) |
 | `duplicate` | `expected_candidate`, `pair_id`, `likelihood`(높음/낮음/null), `compared_time_kind`(주문/승인/수신) |

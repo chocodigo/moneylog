@@ -1,4 +1,6 @@
 import { chmod, readFile, writeFile } from "node:fs/promises";
+import { DEFAULT_DUPLICATE_CONFIG, type DuplicateConfig } from "../core/duplicates.ts";
+import { DEFAULT_DATABASE_PATH } from "./db/database.ts";
 
 const ENV_PATH = ".env";
 
@@ -25,4 +27,22 @@ export async function setEnvValues(values: Record<string, string>): Promise<void
   }
   await writeFile(ENV_PATH, env, { mode: 0o600 });
   await chmod(ENV_PATH, 0o600);
+}
+
+// DB 위치. 실제 원본이 들어가므로 기본값은 Git 제외 폴더다
+export function databasePathFromEnv(): string {
+  return process.env.DATABASE_PATH || DEFAULT_DATABASE_PATH;
+}
+
+// 중복 판정 시간 기준(분). 없으면 core의 기본값(5/60/10)을 쓴다
+export function duplicateConfigFromEnv(defaults: DuplicateConfig = DEFAULT_DUPLICATE_CONFIG): DuplicateConfig {
+  const read = (name: string, fallback: number) => {
+    const value = Number(process.env[name]);
+    return Number.isFinite(value) && value > 0 ? value : fallback;
+  };
+  return {
+    highMinutes: read("DUPLICATE_HIGH_MINUTES", defaults.highMinutes),
+    lowMinutes: read("DUPLICATE_LOW_MINUTES", defaults.lowMinutes),
+    smsInputMinutes: read("SMS_INPUT_DUPLICATE_MINUTES", defaults.smsInputMinutes),
+  };
 }

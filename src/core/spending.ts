@@ -12,7 +12,9 @@ export type EventType = (typeof EVENT_TYPES)[number];
 export const CATEGORIES = ["식비", "생필품", "의류", "미용", "반려동물", "교통비", "주거비", "의료 및 건강", "여가", "기타"] as const;
 export type Category = (typeof CATEGORIES)[number];
 
+// 결제 확정(실제 소비인지, 금액이 맞는지)과 분류 상태(카테고리가 정해졌는지)는 따로 본다 (PRD 5.2)
 export type Confirmation = "확정" | "미확인";
+export type Classification = "분류됨" | "미분류";
 // PRD 5.2. 부부 사용자 구분은 P2라 MVP에서는 항상 null
 export type SpendingScope = "공동생활비" | "개인용돈";
 
@@ -124,6 +126,8 @@ export interface SpendingRecord {
   amountCandidates: number[];
   amountBreakdown: LlmExtraction["amount_breakdown"];
   category: Category | null;
+  // PAYMENT만 값이 있다. 미분류 결제도 확정이면 합계에 들어가고, 나중에 사용자에게 분류를 묻는다
+  classification: Classification | null;
   spendingScope: SpendingScope | null;
   confirmation: Confirmation;
   countsTowardConfirmedTotal: boolean;
@@ -194,14 +198,12 @@ export function finalizeExtraction(source: SpendingSource, outcome: ExtractionOu
   // 기타는 "무엇을 샀는지는 알지만 맞는 칸이 없다"는 뜻이다. 상품명 없이 기타로 두면 분류 실패를 확정으로 숨기게 된다 (PRD 5.2)
   let category = llm?.category ?? null;
   if (category === "기타" && items.length === 0) category = null;
-  if (eventType === "PAYMENT" && category === null) reasons.push("카테고리 판단 근거 없음");
 
+  // 결제 확정에는 카테고리가 필요 없다. 미분류여도 실제 결제이고 금액이 맞으면 소비 합계에 넣는다
   const verified = amountStatus === "verified";
   let confirmed: boolean;
   switch (eventType) {
     case "PAYMENT":
-      confirmed = verified && category !== null;
-      break;
     case "REFUND":
     case "TRANSFER":
       confirmed = verified;
@@ -230,6 +232,7 @@ export function finalizeExtraction(source: SpendingSource, outcome: ExtractionOu
       order_total: fromText(llm?.amount_breakdown.order_total ?? null),
     },
     category,
+    classification: eventType === "PAYMENT" ? (category === null ? "미분류" : "분류됨") : null,
     spendingScope: null,
     confirmation: confirmed ? "확정" : "미확인",
     countsTowardConfirmedTotal: eventType === "PAYMENT" && confirmed,
