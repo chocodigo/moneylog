@@ -18,3 +18,4 @@ data/private/
 *.sqlite3
 
 .DS_Store
+.env.example
