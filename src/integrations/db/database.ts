@@ -120,6 +120,66 @@ CREATE TABLE IF NOT EXISTS report_deliveries (
   sent_at       TEXT
 );
 
+-- 아래 넷은 사용자 답장 처리 (Task 9). 기존 테이블(raw_inputs·spending_events는 source가 email·sms로 고정)을 바꾸지 않으려고 따로 둔다
+-- 나중에 raw_inputs·spending_events가 reply 같은 새 출처를 받도록 통합하는 것은 ROADMAP P2
+
+-- 봇이 보낸 충전 관련 메시지 번호 → 충전 이벤트. 사용자가 이 메시지에 답장하면 어느 충전에 대한 답인지 여기서 찾는다
+CREATE TABLE IF NOT EXISTS topup_messages (
+  message_id     TEXT PRIMARY KEY,
+  topup_event_id INTEGER NOT NULL REFERENCES spending_events(id),
+  -- question: 사용처 질문, response: 답장 처리 결과 안내
+  kind           TEXT NOT NULL CHECK (kind IN ('question', 'response')),
+  created_at     TEXT NOT NULL
+);
+
+-- 사용자 답장 원본. 메시지 번호가 기본 키라 같은 답장은 한 번만 처리한다. AI 실패·저장 실패여도 원본은 남는다
+CREATE TABLE IF NOT EXISTS reply_messages (
+  message_id     TEXT PRIMARY KEY,
+  channel_id     TEXT NOT NULL,
+  author_id      TEXT NOT NULL,
+  reply_to_id    TEXT,
+  -- 연결된 충전. 원래 질문을 찾지 못하면 NULL
+  topup_event_id INTEGER REFERENCES spending_events(id),
+  text           TEXT NOT NULL,
+  received_at    TEXT NOT NULL,
+  -- processing: 처리 중(멈췄으면 결과 모름), recorded: 결제 저장, topup_only: 충전만 함, later: 나중에 알려 줌,
+  -- needs_info: 금액·사용처 불명확(저장 안 함), unlinked: 원래 질문 모름, ai_failed, save_failed
+  status         TEXT NOT NULL CHECK (status IN ('processing', 'recorded', 'topup_only', 'later', 'needs_info', 'unlinked', 'ai_failed', 'save_failed')),
+  last_error     TEXT,
+  created_at     TEXT NOT NULL,
+  processed_at   TEXT
+);
+
+-- 답장으로 확인한 실제 결제 (PAYMENT). 충전과 독립된 결제이고, 금액·가맹점은 답장 원문에 있는 값만 저장한다
+CREATE TABLE IF NOT EXISTS reply_payments (
+  id                  INTEGER PRIMARY KEY,
+  reply_message_id    TEXT NOT NULL REFERENCES reply_messages(message_id),
+  -- 답장 안 순서. (답장, 순서)가 유일해서 같은 답장을 다시 저장해도 결제가 늘지 않는다
+  item_index          INTEGER NOT NULL,
+  user_id             TEXT NOT NULL,
+  event_type          TEXT NOT NULL DEFAULT 'PAYMENT' CHECK (event_type = 'PAYMENT'),
+  merchant            TEXT NOT NULL,
+  merchant_normalized TEXT NOT NULL,
+  amount              INTEGER NOT NULL,
+  items               TEXT NOT NULL,
+  category            TEXT,
+  classification      TEXT NOT NULL CHECK (classification IN ('분류됨', '미분류')),
+  -- 사용자가 말한 결제일(KST YYYY-MM-DD). 말하지 않았으면 NULL(결제일 미확인, 합계 제외). 답장 시각·충전일로 채우지 않는다
+  paid_date           TEXT,
+  date_text           TEXT,
+  created_at          TEXT NOT NULL,
+  UNIQUE (reply_message_id, item_index)
+);
+
+-- 충전 ↔ 답장 결제 다대다 연결. topup_payment_links는 spending_events만 가리킬 수 있어 따로 둔다. 잔액 계산·자동 배분은 하지 않는다
+CREATE TABLE IF NOT EXISTS topup_reply_links (
+  topup_event_id   INTEGER NOT NULL REFERENCES spending_events(id),
+  reply_payment_id INTEGER NOT NULL REFERENCES reply_payments(id),
+  amount           INTEGER,
+  created_at       TEXT NOT NULL,
+  PRIMARY KEY (topup_event_id, reply_payment_id)
+);
+
 -- 수동 리포트(pnpm report) 발송 이력. 보낼 때마다 한 행이고 정기 발송을 막지 않는다. --dry-run은 남기지 않는다
 CREATE TABLE IF NOT EXISTS manual_report_sends (
   id          INTEGER PRIMARY KEY,

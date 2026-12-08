@@ -7,14 +7,17 @@ import {
   DEFAULT_DUPLICATE_CONFIG,
   findDuplicateCandidates,
   inputFingerprint,
+  isReplyDuplicateCandidate,
   normalizeMerchant,
   type DuplicateCandidate,
   type DuplicateCheckEvent,
   type DuplicateConfig,
 } from "../../core/duplicates.ts";
 import type { EmailMessage } from "../../core/email.ts";
-import type { ReportCandidate, ReportEvent } from "../../core/report.ts";
+import type { ReplyPayment } from "../../core/reply.ts";
+import type { ReplyCandidate, ReportCandidate, ReportEvent } from "../../core/report.ts";
 import type { SmsRecord } from "../../core/sms.ts";
+import type { IncomingMessage } from "../../core/messenger.ts";
 import type { EventType, SpendingRecord, SpendingSource } from "../../core/spending.ts";
 import { DEFAULT_USER_ID, transaction } from "./database.ts";
 
@@ -318,6 +321,95 @@ export function getTopUpQuestion(db: DatabaseSync, eventId: number): { status: T
   return { status: row.status as TopUpQuestionStatus, attempts: Number(row.attempts), lastError: (row.last_error as string | null) ?? null };
 }
 
+// 봇이 보낸 충전 관련 메시지 번호를 남긴다. 사용자가 이 메시지에 답장하면 이 충전에 대한 답으로 본다 (Task 9)
+export function recordTopUpMessage(db: DatabaseSync, messageId: string, topUpEventId: number, kind: "question" | "response"): void {
+  db.prepare("INSERT OR IGNORE INTO topup_messages (message_id, topup_event_id, kind, created_at) VALUES (?, ?, ?, ?)").run(
+    messageId,
+    topUpEventId,
+    kind,
+    new Date().toISOString(),
+  );
+}
+
+// 답장한 원래 메시지가 봇의 충전 메시지이고, 그 이벤트가 지금도 충전일 때만 충전 번호를 돌려준다
+export function findTopUpByMessage(db: DatabaseSync, messageId: string): number | null {
+  const row = db
+    .prepare(
+      `SELECT m.topup_event_id AS id FROM topup_messages m JOIN spending_events e ON e.id = m.topup_event_id
+       WHERE m.message_id = ? AND e.event_type = 'TOP_UP'`,
+    )
+    .get(messageId) as Row | undefined;
+  return row ? Number(row.id) : null;
+}
+
+export type ReplyStatus = "processing" | "recorded" | "topup_only" | "later" | "needs_info" | "unlinked" | "ai_failed" | "save_failed";
+
+// 답장 원본을 저장하며 선점한다. 같은 메시지 번호가 이미 있으면(재전달, 동시 처리) false라 다시 처리하지 않는다
+export function claimReply(db: DatabaseSync, message: IncomingMessage, topUpEventId: number | null): boolean {
+  const result = db
+    .prepare(
+      `INSERT OR IGNORE INTO reply_messages (message_id, channel_id, author_id, reply_to_id, topup_event_id, text, received_at, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'processing', ?)`,
+    )
+    .run(message.id, message.channelId, message.authorId, message.replyToId, topUpEventId, message.text, message.receivedAt, new Date().toISOString());
+  return Number(result.changes) === 1;
+}
+
+export function finishReply(db: DatabaseSync, messageId: string, status: Exclude<ReplyStatus, "processing" | "recorded">, error: string | null = null): void {
+  db.prepare("UPDATE reply_messages SET status = ?, last_error = ?, processed_at = ? WHERE message_id = ?").run(status, error, new Date().toISOString(), messageId);
+}
+
+// 답장 하나의 결제 전부와 충전 연결, 답장 상태를 한 트랜잭션으로 저장한다. 하나라도 실패하면 아무것도 남지 않는다
+// 같은 답장으로 다시 불려도 (답장, 순서)가 유일해서 결제가 늘지 않는다
+export function saveReplyPayments(db: DatabaseSync, messageId: string, topUpEventId: number, payments: ReplyPayment[]): number[] {
+  return transaction(db, () => {
+    const now = new Date().toISOString();
+    const insert = db.prepare(
+      `INSERT INTO reply_payments (reply_message_id, item_index, user_id, merchant, merchant_normalized, amount, items, category, classification,
+         paid_date, date_text, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (reply_message_id, item_index) DO UPDATE SET item_index = excluded.item_index
+       RETURNING id`,
+    );
+    const link = db.prepare("INSERT OR IGNORE INTO topup_reply_links (topup_event_id, reply_payment_id, amount, created_at) VALUES (?, ?, ?, ?)");
+    const ids = payments.map((p, i) => {
+      const row = insert.get(messageId, i, DEFAULT_USER_ID, p.merchant, p.merchantNormalized, p.amount, JSON.stringify(p.items), p.category, p.classification, p.paidDate, p.dateText, now) as Row;
+      link.run(topUpEventId, Number(row.id), p.amount, now);
+      return Number(row.id);
+    });
+    db.prepare("UPDATE reply_messages SET status = 'recorded', last_error = NULL, processed_at = ? WHERE message_id = ?").run(now, messageId);
+    return ids;
+  });
+}
+
+export function getReply(db: DatabaseSync, messageId: string): { status: ReplyStatus; topUpEventId: number | null; lastError: string | null } | null {
+  const row = db.prepare("SELECT * FROM reply_messages WHERE message_id = ?").get(messageId) as Row | undefined;
+  if (!row) return null;
+  return {
+    status: row.status as ReplyStatus,
+    topUpEventId: row.topup_event_id === null ? null : Number(row.topup_event_id),
+    lastError: (row.last_error as string | null) ?? null,
+  };
+}
+
+export function listReplyPayments(db: DatabaseSync): { id: number; replyMessageId: string; merchant: string; amount: number; category: string | null; paidDate: string | null; topUpEventIds: number[] }[] {
+  const rows = db
+    .prepare(
+      `SELECT p.*, (SELECT group_concat(topup_event_id) FROM topup_reply_links l WHERE l.reply_payment_id = p.id) AS topups
+       FROM reply_payments p ORDER BY p.id`,
+    )
+    .all() as Row[];
+  return rows.map((row) => ({
+    id: Number(row.id),
+    replyMessageId: row.reply_message_id as string,
+    merchant: row.merchant as string,
+    amount: Number(row.amount),
+    category: (row.category as string | null) ?? null,
+    paidDate: (row.paid_date as string | null) ?? null,
+    topUpEventIds: row.topups === null ? [] : String(row.topups).split(",").map(Number),
+  }));
+}
+
 export type ReportDeliveryStatus = "sending" | "sent" | "retry" | "failed" | "uncertain";
 
 export interface ReportDelivery {
@@ -437,6 +529,13 @@ const KST_TIME = (column: string) => `CASE WHEN ${column} LIKE '%T%' THEN strfti
 
 // from~to(KST, 양끝 포함)에 결제일이 있는 이벤트와, 결제일이 없지만 그 사이에 받은 이벤트
 export function listReportEvents(db: DatabaseSync, from: string, to: string): ReportEvent[] {
+  // 답장 결제(Task 9)는 다른 테이블이라 따로 조회해 같은 모양으로 붙인다. 합산·중복 조정은 리포트 계산(core/report.ts)이 똑같이 한다
+  const merged = [...listSpendingReportEvents(db, from, to), ...listReplyReportEvents(db, from, to)];
+  const key = (e: ReportEvent) => `${e.paidDate ?? ""} ${e.paidTime ?? ""}`;
+  return merged.sort((a, b) => key(a).localeCompare(key(b)) || a.id - b.id);
+}
+
+function listSpendingReportEvents(db: DatabaseSync, from: string, to: string): ReportEvent[] {
   const rows = db
     .prepare(
       `SELECT * FROM (
@@ -473,6 +572,57 @@ export function listReportEvents(db: DatabaseSync, from: string, to: string): Re
       topUpQuestion: (row.question_status as string | null) ?? null,
     };
   });
+}
+
+// 답장 결제. 결제일은 사용자가 말한 날짜뿐이고 시각은 없다. 결제일이 없으면 답장을 받은 날 리포트에 "결제일 미확인"으로 나온다
+function listReplyReportEvents(db: DatabaseSync, from: string, to: string): ReportEvent[] {
+  const rows = db
+    .prepare(
+      `SELECT * FROM (
+         SELECT p.*, date(m.received_at, '+9 hours') AS received_date
+         FROM reply_payments p JOIN reply_messages m ON m.message_id = p.reply_message_id
+         WHERE m.status = 'recorded'
+       )
+       WHERE paid_date BETWEEN ? AND ? OR (paid_date IS NULL AND received_date BETWEEN ? AND ?)`,
+    )
+    .all(from, to, from, to) as Row[];
+  return rows.map((row) => ({
+    id: -Number(row.id),
+    source: "reply",
+    eventType: "PAYMENT",
+    merchant: row.merchant as string,
+    items: JSON.parse(row.items as string) as string[],
+    amount: Number(row.amount),
+    llmAmount: Number(row.amount),
+    category: (row.category as string | null) ?? null,
+    // 답장 원문에서 금액·가맹점을 확인한 것만 저장하므로 모두 결제 확정이다
+    countsTowardTotal: true,
+    paidDate: (row.paid_date as string | null) ?? null,
+    paidTime: null,
+    paidDateBasis: row.paid_date === null ? null : "결제",
+    receivedDate: row.received_date as string,
+    reasons: [],
+    topUpQuestion: null,
+  }));
+}
+
+// 답장 결제 ↔ 메일·문자 결제 후보 전체. 조회할 때마다 계산해서, 답장 뒤에 들어온 메일·문자도 비교된다
+export function listReplyCandidates(db: DatabaseSync): ReplyCandidate[] {
+  const replies = db
+    .prepare("SELECT p.* FROM reply_payments p JOIN reply_messages m ON m.message_id = p.reply_message_id WHERE m.status = 'recorded' AND p.paid_date IS NOT NULL")
+    .all() as Row[];
+  const find = db.prepare(
+    "SELECT * FROM spending_events WHERE user_id = ? AND event_type = 'PAYMENT' AND counts_toward_total = 1 AND amount = ? AND merchant_normalized = ?",
+  );
+  const candidates: ReplyCandidate[] = [];
+  for (const r of replies) {
+    const reply = { userId: r.user_id as string, amount: Number(r.amount), merchantNormalized: r.merchant_normalized as string, paidDate: r.paid_date as string };
+    for (const other of (find.all(reply.userId, reply.amount, reply.merchantNormalized) as Row[]).map(toCheckEvent)) {
+      if (!isReplyDuplicateCandidate(reply, other)) continue;
+      candidates.push({ replyEventId: -Number(r.id), eventId: other.id, eventSource: other.source, amount: reply.amount, merchantNormalized: reply.merchantNormalized });
+    }
+  }
+  return candidates;
 }
 
 // 중복 후보 전체. 일대일인지 다대다인지는 전체를 봐야 알 수 있어 날짜로 거르지 않는다
@@ -517,6 +667,9 @@ export interface SpendingSummary {
   raw: Record<RawStatus, number>;
   // 충전 사용처 질문 발송 상태별 건수 (지금도 충전인 이벤트만)
   topUpQuestions: Record<TopUpQuestionStatus, number>;
+  // 답장으로 확인한 결제 (Task 9). 위 확정 소비(메일·문자)와 따로 센다. 결제일 미확인은 리포트 합계에서도 빠진다
+  replyPayments: { dated: Bucket; undated: Bucket; duplicateCandidates: number };
+  replies: Partial<Record<ReplyStatus, number>>;
 }
 
 export function summarize(db: DatabaseSync): SpendingSummary {
@@ -550,7 +703,18 @@ export function summarize(db: DatabaseSync): SpendingSummary {
     .all() as Row[]) {
     topUpQuestions[row.status as TopUpQuestionStatus] = Number(row.count);
   }
+  const replyWhere = "FROM reply_payments p JOIN reply_messages m ON m.message_id = p.reply_message_id WHERE m.status = 'recorded'";
+  const replies: Partial<Record<ReplyStatus, number>> = {};
+  for (const row of db.prepare("SELECT status, COUNT(*) AS count FROM reply_messages GROUP BY status").all() as Row[]) {
+    replies[row.status as ReplyStatus] = Number(row.count);
+  }
   return {
+    replyPayments: {
+      dated: bucket(`SELECT COUNT(*) AS count, SUM(p.amount) AS amount ${replyWhere} AND p.paid_date IS NOT NULL`),
+      undated: bucket(`SELECT COUNT(*) AS count, SUM(p.amount) AS amount ${replyWhere} AND p.paid_date IS NULL`),
+      duplicateCandidates: listReplyCandidates(db).length,
+    },
+    replies,
     confirmed: bucket(`SELECT COUNT(*) AS count, SUM(amount) AS amount FROM spending_events WHERE ${confirmedWhere}`),
     uncategorized: bucket(`SELECT COUNT(*) AS count, SUM(amount) AS amount FROM spending_events WHERE ${confirmedWhere} AND classification = '미분류'`),
     byCategory,

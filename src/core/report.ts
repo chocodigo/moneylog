@@ -6,8 +6,10 @@ import { isSafeToResend } from "./topup.ts";
 // AI는 이 결과를 보고 짧은 요약 문장만 쓴다. 숫자는 쓰지 못하게 막는다 (acceptAiSummary)
 
 export interface ReportEvent {
+  // 메일·문자는 spending_events.id(양수). 답장 결제(Task 9)는 reply_payments.id에 -를 붙인다. 두 테이블 번호가 겹쳐도 중복 조정에서 섞이지 않는다
   id: number;
-  source: "email" | "sms";
+  // reply: 충전 질문에 대한 사용자 답장으로 확인한 결제 (reply_payments)
+  source: "email" | "sms" | "reply";
   eventType: EventType;
   merchant: string | null;
   items: string[];
@@ -43,6 +45,17 @@ export interface ReportCandidate {
   dateOnly: boolean;
 }
 
+// 답장 결제와 메일·문자 결제의 중복 후보. 답장에는 승인 시각이 없어 날짜만 같은 낮음뿐이다 (PRD 7.2). 자동 차감하지 않는다
+// 조회할 때 계산한다. 답장 뒤에 들어온 메일·문자와도 비교되도록 따로 저장하지 않는다
+export interface ReplyCandidate {
+  // ReportEvent.id와 같은 음수 번호
+  replyEventId: number;
+  eventId: number;
+  eventSource: "email" | "sms";
+  amount: number;
+  merchantNormalized: string;
+}
+
 export interface Bucket {
   count: number;
   amount: number;
@@ -67,8 +80,10 @@ const sum = (events: ReportEvent[]): Bucket => ({ count: events.length, amount: 
 // 중복 조정 대상(뺄 이벤트 ID)을 후보 테이블 전체로 한 번 정한다 (PRD 9.1)
 // 날짜 범위 안에서만 보면 전체로는 다대다인 쌍이 일대일처럼 보여 잘못 빠질 수 있다. 일간·월간이 같은 결과를 쓴다
 // 일대일 높음 쌍: 가능성 높음이고 두 이벤트가 다른 어떤 후보에도 없다. 양쪽 다 검증된 금액이므로 메일을 남기고 문자를 뺀다
-export function planDuplicateAdjustment(candidates: ReportCandidate[]): Map<number, number> {
+// touchedByReplies: 답장 결제와도 후보인 메일·문자 이벤트. 그 이벤트가 걸린 쌍은 일대일이 아니라 다대다다
+export function planDuplicateAdjustment(candidates: ReportCandidate[], touchedByReplies: ReadonlySet<number> = new Set()): Map<number, number> {
   const appearances = new Map<number, number>();
+  for (const id of touchedByReplies) appearances.set(id, 1);
   for (const c of candidates) {
     appearances.set(c.emailEventId, (appearances.get(c.emailEventId) ?? 0) + 1);
     appearances.set(c.smsEventId, (appearances.get(c.smsEventId) ?? 0) + 1);
@@ -85,8 +100,8 @@ export function planDuplicateAdjustment(candidates: ReportCandidate[]): Map<numb
 
 export type CandidateKind = "일대일 높음" | "낮음" | "다대다";
 
-export function candidateKind(candidate: ReportCandidate, all: ReportCandidate[]): CandidateKind {
-  const touches = (id: number) => all.filter((c) => c.emailEventId === id || c.smsEventId === id).length;
+export function candidateKind(candidate: ReportCandidate, all: ReportCandidate[], touchedByReplies: ReadonlySet<number> = new Set()): CandidateKind {
+  const touches = (id: number) => all.filter((c) => c.emailEventId === id || c.smsEventId === id).length + (touchedByReplies.has(id) ? 1 : 0);
   if (touches(candidate.emailEventId) > 1 || touches(candidate.smsEventId) > 1) return "다대다";
   return candidate.likelihood === "높음" ? "일대일 높음" : "낮음";
 }
@@ -124,6 +139,8 @@ export interface DailyReport {
   refunds: ReportEvent[];
   // 오늘 결제와 관련된 중복 후보. 사용자 확인 기능(Task 9·10) 전이라 모두 확인 필요다
   duplicates: (ReportCandidate & { kind: CandidateKind; deducted: boolean })[];
+  // 오늘 결제와 관련된 답장 결제 ↔ 메일·문자 후보. 모두 낮음이라 양쪽 다 집계한다
+  replyDuplicates: ReplyCandidate[];
   // 결제일을 모르는 확정 결제. 날짜를 정할 수 없어 일간·월간 합계에서 빼고 수신일 리포트에 따로 보여 준다
   undatedToday: ReportEvent[];
   undatedMonth: Bucket;
@@ -135,11 +152,14 @@ export interface DailyReportInput {
   events: ReportEvent[];
   // 후보 테이블 전체
   candidates: ReportCandidate[];
+  // 답장 결제 후보 전체
+  replyCandidates?: ReplyCandidate[];
 }
 
-export function buildDailyReport({ date, events, candidates }: DailyReportInput): DailyReport {
+export function buildDailyReport({ date, events, candidates, replyCandidates = [] }: DailyReportInput): DailyReport {
   const monthStart = `${date.slice(0, 7)}-01`;
-  const deducted = planDuplicateAdjustment(candidates);
+  const touchedByReplies = new Set(replyCandidates.map((c) => c.eventId));
+  const deducted = planDuplicateAdjustment(candidates, touchedByReplies);
   const inMonth = events.filter((e) => e.paidDate !== null && e.paidDate >= monthStart && e.paidDate <= date);
   const today = inMonth.filter((e) => e.paidDate === date);
   const undated = events.filter((e) => e.paidDate === null && e.eventType === "PAYMENT" && e.countsTowardTotal && e.receivedDate >= monthStart && e.receivedDate <= date);
@@ -161,7 +181,8 @@ export function buildDailyReport({ date, events, candidates }: DailyReportInput)
     refunds: listed("REFUND"),
     duplicates: candidates
       .filter((c) => todayIds.has(c.emailEventId) || todayIds.has(c.smsEventId))
-      .map((c) => ({ ...c, kind: candidateKind(c, candidates), deducted: deducted.get(c.smsEventId) === c.emailEventId })),
+      .map((c) => ({ ...c, kind: candidateKind(c, candidates, touchedByReplies), deducted: deducted.get(c.smsEventId) === c.emailEventId })),
+    replyDuplicates: replyCandidates.filter((c) => todayIds.has(c.replyEventId) || todayIds.has(c.eventId)),
     undatedToday: undated.filter((e) => e.receivedDate === date),
     undatedMonth: sum(undated),
   };
@@ -201,7 +222,9 @@ function dateLabel(date: string): string {
   const [y, m, d] = date.split("-").map(Number) as [number, number, number];
   return `${m}월 ${d}일(${WEEKDAYS[new Date(Date.UTC(y, m - 1, d)).getUTCDay()]})`;
 }
-const sourceLabel = (e: ReportEvent) => (e.source === "email" ? "메일" : "문자");
+const sourceLabel = (e: ReportEvent) => (e.source === "email" ? "메일" : e.source === "sms" ? "문자" : "답장");
+// 답장 결제는 음수 번호라 R을 붙여 양수로 보여 준다
+const idOf = (e: Pick<ReportEvent, "id" | "source">) => (e.source === "reply" ? `#R${-e.id}` : `#${e.id}`);
 const merchantOf = (e: ReportEvent) => e.merchant ?? "가맹점 모름";
 function itemsOf(e: ReportEvent): string {
   if (e.items.length === 0) return "";
@@ -228,7 +251,7 @@ export function formatDailyReport(report: DailyReport, aiSummary: string | null)
 
   lines.push("■ 오늘 소비");
   if (r.payments.length === 0) lines.push("오늘 결제일로 기록된 확정 결제가 없어요.");
-  else lines.push(...totalsLines(r.today, r.duplicates.length));
+  else lines.push(...totalsLines(r.today, r.duplicates.length + r.replyDuplicates.length));
   lines.push("");
 
   if (aiSummary) lines.push("■ 요약 (AI)", aiSummary, "");
@@ -245,7 +268,7 @@ export function formatDailyReport(report: DailyReport, aiSummary: string | null)
       const time = e.paidTime ? `${ordered ? "주문 " : ""}${e.paidTime} ` : "";
       const note =
         (ordered ? " (주문일 기준 잠정)" : "") + (e.deductedFor !== null ? ` (메일 #${e.deductedFor}와 같은 결제로 보고 잠정 제외)` : "");
-      lines.push(`- ${time}${merchantOf(e)}${itemsOf(e)} ${won(e.amount!)} [${e.category ?? "미분류"}] ${sourceLabel(e)} #${e.id}${note}`);
+      lines.push(`- ${time}${merchantOf(e)}${itemsOf(e)} ${won(e.amount!)} [${e.category ?? "미분류"}] ${sourceLabel(e)} ${idOf(e)}${note}`);
     }
     lines.push("");
   }
@@ -258,7 +281,7 @@ export function formatDailyReport(report: DailyReport, aiSummary: string | null)
   const review: string[] = [];
   if (r.today.uncategorized.count > 0) {
     review.push(`미분류 결제 ${r.today.uncategorized.count}건 (이미 소비 합계에 포함, 카테고리만 미정)`);
-    for (const e of r.payments.filter((p) => p.category === null && p.deductedFor === null)) review.push(`  · ${merchantOf(e)} ${won(e.amount!)} #${e.id}`);
+    for (const e of r.payments.filter((p) => p.category === null && p.deductedFor === null)) review.push(`  · ${merchantOf(e)} ${won(e.amount!)} ${idOf(e)}`);
   }
   if (r.unconfirmedPayments.length > 0) {
     review.push(`금액 미확인 결제 ${r.unconfirmedPayments.length}건 (합계 제외)`);
@@ -283,9 +306,16 @@ export function formatDailyReport(report: DailyReport, aiSummary: string | null)
       review.push(`  · ${c.merchantNormalized} ${won(c.amount)} 메일 #${c.emailEventId} ↔ 문자 #${c.smsEventId} (${c.kind}${basis}, ${how})`);
     }
   }
+  if (r.replyDuplicates.length > 0) {
+    review.push(`답장·메일/문자 중복 의심 ${r.replyDuplicates.length}건`);
+    for (const c of r.replyDuplicates) {
+      const other = c.eventSource === "email" ? "메일" : "문자";
+      review.push(`  · ${c.merchantNormalized} ${won(c.amount)} 답장 ${idOf({ id: c.replyEventId, source: "reply" })} ↔ ${other} #${c.eventId} (낮음, 날짜만 같음, 양쪽 모두 집계)`);
+    }
+  }
   if (r.undatedToday.length > 0) {
     review.push(`결제일 미확인 결제 ${r.undatedToday.length}건 (오늘 수신, 날짜를 몰라 합계 제외)`);
-    for (const e of r.undatedToday) review.push(`  · ${merchantOf(e)} ${won(e.amount!)} ${sourceLabel(e)} #${e.id}`);
+    for (const e of r.undatedToday) review.push(`  · ${merchantOf(e)} ${won(e.amount!)} ${sourceLabel(e)} ${idOf(e)}`);
   }
   if (r.transfers.length + r.refunds.length > 0) {
     review.push(`송금 ${r.transfers.length}건, 취소·환불 ${r.refunds.length}건 (합계 제외. 환불을 소비에서 빼는 정산은 아직 지원 안 함)`);
@@ -331,7 +361,7 @@ export function buildReportSummaryPrompt(report: DailyReport): string {
     [report.unconfirmedPayments.length, "금액 미확인 결제"],
     [report.topUps.length, "사용처를 모르는 충전"],
     [report.unknowns.length, "결제인지 알 수 없는 출금"],
-    [report.duplicates.length, "메일·문자 중복 의심"],
+    [report.duplicates.length + report.replyDuplicates.length, "메일·문자 중복 의심"],
     [report.undatedToday.length, "결제일을 모르는 결제"],
   ] as const;
   const facts = [

@@ -147,7 +147,7 @@ export interface SpendingRecord {
 const compact = (s: string) => s.replace(/\s+/g, "");
 
 // LLM이 띄어쓰기를 바꿔 쓰는 경우("쿠팡 ( 주 )")가 있어, 공백을 무시하고 원문에서 같은 글자를 찾아 원문 표기를 돌려준다
-function findInText(text: string, value: string): string | null {
+export function findInText(text: string, value: string): string | null {
   const chars = [...compact(value)];
   if (chars.length === 0) return null;
   const pattern = chars.map((c) => c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s*");

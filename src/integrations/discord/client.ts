@@ -97,8 +97,8 @@ export function createDiscordMessenger(options: DiscordOptions): Messenger {
         const target = await connect();
         sending = true;
         // @everyone 같은 멘션이 본문에 있어도 알림이 가지 않게 한다
-        await target.send({ content: text, allowedMentions: { parse: [] } });
-        return { ok: true };
+        const sent = await target.send({ content: text, allowedMentions: { parse: [] } });
+        return { ok: true, messageId: sent.id };
       } catch (error) {
         // 연결 단계에서 실패하면 다음 전송 때 처음부터 다시 연결한다
         if (!channel) await close();

@@ -13,7 +13,21 @@ export type MessengerError =
   | "network"
   | "unknown";
 
-export type SendOutcome = { ok: true } | { ok: false; error: MessengerError };
+// messageId: 메신저가 붙인 보낸 메시지 번호. 사용자가 이 메시지에 답장하면 어떤 질문에 대한 답인지 이 번호로 찾는다 (Task 9)
+export type SendOutcome = { ok: true; messageId?: string } | { ok: false; error: MessengerError };
+
+// 사용자가 보낸 메시지 (Task 9). 메신저 구현체가 이 모양으로 바꿔 넘기고, 처리 쪽은 디스코드를 모른다
+export interface IncomingMessage {
+  id: string;
+  channelId: string;
+  authorId: string;
+  // 봇(자기 자신 포함)이나 웹훅이 보낸 메시지
+  fromBot: boolean;
+  text: string;
+  // 답장(Reply)으로 보냈으면 원래 메시지 번호. 일반 메시지면 null
+  replyToId: string | null;
+  receivedAt: string;
+}
 
 export interface Messenger {
   // 실패는 throw하지 않고 결과로 돌려준다. 보내기 실패가 수집·저장을 멈추면 안 된다

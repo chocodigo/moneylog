@@ -12,7 +12,7 @@ import {
   type DailyReport,
   type DeliveryStatus,
 } from "../core/report.ts";
-import { claimReportDelivery, finishReportDelivery, getReportDelivery, listReportCandidates, listReportEvents } from "./db/repository.ts";
+import { claimReportDelivery, finishReportDelivery, getReportDelivery, listReplyCandidates, listReportCandidates, listReportEvents } from "./db/repository.ts";
 
 // 요약 문장을 쓰는 AI. 실패해도 throw하지 않고 오류 종류를 돌려준다 (Ollama: generateText)
 export type Summarizer = (system: string, user: string) => Promise<{ ok: true; text: string } | { ok: false; error: string }>;
@@ -33,6 +33,7 @@ export async function prepareDailyReport(
     date,
     events: listReportEvents(db, `${date.slice(0, 7)}-01`, date),
     candidates: listReportCandidates(db),
+    replyCandidates: listReplyCandidates(db),
   });
 
   let summary: string | null = null;

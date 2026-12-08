@@ -80,6 +80,16 @@ export interface DuplicateCandidate {
   merchantNormalized: string;
 }
 
+// 답장 결제(Task 9)와 메일·문자 결제가 같은 결제일 수 있는지. 답장에는 승인 시각이 없어 PRD 7.2의 "한쪽이라도 날짜만 있으면" 규칙을 쓴다:
+// 같은 사용자·금액·정규화 가맹점이고 KST 날짜(메일·문자는 결제일 → 주문일)가 같으면 낮음. 결제일을 모르는 답장 결제는 비교하지 않는다
+export function isReplyDuplicateCandidate(
+  reply: { userId: string; amount: number; merchantNormalized: string; paidDate: string | null },
+  other: DuplicateCheckEvent,
+): boolean {
+  if (reply.paidDate === null || other.eventType !== "PAYMENT" || other.userId !== reply.userId) return false;
+  return other.amount === reply.amount && other.merchantNormalized === reply.merchantNormalized && other.date?.date === reply.paidDate;
+}
+
 // 새 이벤트 하나와 기존 이벤트들을 비교해 메일·문자 중복 후보를 찾는다. 표시만 하고 지우거나 합치지 않는다
 // 양쪽 다 승인 시각이 있으면 시각 차이로 높음/낮음(5분/60분)을 나눈다
 // 한쪽이라도 날짜만 있으면(결제일·주문일) 같은 KST 날짜일 때 낮음으로만 표시한다. 날짜만으로는 높음(자동 차감)이 되지 않는다

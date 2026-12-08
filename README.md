@@ -23,15 +23,17 @@
 
 - **일간 소비 리포트(Task 8) 구현, 디스코드 수신 확인.** `pnpm report`가 한국 시간 기준 하루의 확정 소비(조정 전 합계, 메일·문자 중복 조정액, 잠정 소비 합계), 카테고리별·미분류 금액, 결제 내역, 이번 달 누적, 확인 필요 내역(금액 미확인, 충전, UNKNOWN, 중복 의심, 결제일 미확인, 송금·환불)을 만들어 디스코드로 보낸다. 금액 계산은 전부 코드가 하고, Ollama는 숫자 없는 두 문장 요약만 쓴다(실패해도 리포트는 나감). 2000자를 넘으면 나눠 보낸다.
 
+- **충전 질문 답장 처리(Task 9) 구현, 실제 디스코드 답장 확인 전.** 충전 질문 메시지에 디스코드 답장(Reply)으로 "배민 23,000원, 다이소 5천원"처럼 쓰면 Ollama가 사용처·금액·품목·카테고리를 뽑고, 코드가 답장 원문에 그 금액·가맹점이 있는지 확인한 뒤 결제로 저장하고 충전과 연결한다. 불명확하면 저장하지 않고 다시 묻는다. "충전만 했어", "나중에 알려줄게"도 처리한다. 기본 꺼짐(`DISCORD_REPLY_ENABLED`), 켜려면 Developer Portal에서 Message Content 인텐트가 필요하다. 아래 "충전 질문 답장" 참고.
+
 - **자동 실행(Task 11) 구현.** `SCHEDULER_ENABLED=true`로 `pnpm start`를 켜 두면, 서버가 5분마다 Gmail 새 주문 메일을 저장·분석하고 매일 22:00(KST)에 일간 리포트를 보낸다. 같은 날짜 리포트는 한 번만 자동 발송하며 기록은 DB에 남아 재시작해도 유지된다. 실제 서버를 임시 DB·짧은 주기로 돌려 확인했고, 실제 채널로의 22시 자동 발송은 아직 확인 전이다. 아래 "자동 실행" 참고.
 
-진행 상황의 기준은 `docs/ROADMAP.md`다. 충전 질문 답장 처리는 아직 없다.
+진행 상황의 기준은 `docs/ROADMAP.md`다.
 
 ## 메신저 전략
 
 - **최종 목표: 카카오톡.** KakaoTalk Bot API 제휴 승인 후 연동한다.
 - **Discord: 중간 공유(MVP)용 메신저.** 승인 전에도 메시지와 버튼 상호작용을 검증할 수 있어 먼저 사용한다. 카카오톡 연동은 중간 공유 이후(Phase 4)다.
-- 메신저는 교체 가능해야 하므로 핵심 로직은 특정 메신저를 모른다. 보내는 쪽은 `src/core/messenger.ts`의 `Messenger`(`send`, `close`)만 쓰고, 디스코드 구현은 `src/integrations/discord/`에 있다. 카카오톡은 같은 모양의 구현을 `src/integrations/kakao/`에 만들고 생성하는 곳만 바꾼다.
+- 메신저는 교체 가능해야 하므로 핵심 로직은 특정 메신저를 모른다. 보내는 쪽은 `src/core/messenger.ts`의 `Messenger`(`send`, `close`)만 쓰고, 받는 쪽은 메신저 메시지를 공통 모양 `IncomingMessage`로 바꿔 넘긴다. 디스코드 구현은 `src/integrations/discord/`(`client.ts` 보내기, `receiver.ts` 받기)에 있다. 카카오톡은 같은 모양의 구현을 `src/integrations/kakao/`에 만들고 생성하는 곳만 바꾼다.
 
 ## 통합 계획
 
@@ -72,7 +74,7 @@ tests/fixtures/    익명화한 실제 메일·문자 샘플과 정답 (expected
 
 ## 데이터 저장 구조
 
-SQLite 파일 하나(`DATABASE_PATH`, 기본 `data/private/moneylog.db`, 권한 600)에 테이블 7개를 둔다. 상세는 `docs/PRD.md` 3.2, 7장.
+SQLite 파일 하나(`DATABASE_PATH`, 기본 `data/private/moneylog.db`, 권한 600)에 테이블 11개를 둔다. 상세는 `docs/PRD.md` 3.2, 7장.
 
 | 테이블 | 내용 |
 |---|---|
@@ -83,6 +85,12 @@ SQLite 파일 하나(`DATABASE_PATH`, 기본 `data/private/moneylog.db`, 권한 
 | `topup_questions` | 충전 사용처 질문 발송 상태 (충전당 한 행) |
 | `report_deliveries` | 정기(자동) 일간 리포트 발송 상태·재시도 횟수 (날짜당 한 행) |
 | `manual_report_sends` | 수동 `pnpm report` 발송 이력 (보낼 때마다 한 행, `--dry-run`은 안 남김) |
+| `topup_messages` | 봇이 보낸 충전 질문·결과 안내의 메시지 번호 → 충전 (답장 연결용, Task 9) |
+| `reply_messages` | 사용자 답장 원본과 처리 상태 (메시지 번호당 한 행, 중복 처리 방지) |
+| `reply_payments` | 답장으로 확인한 실제 결제 (PAYMENT, 사용자가 말한 결제일, 없으면 결제일 미확인) |
+| `topup_reply_links` | 충전↔답장 결제 다대다 연결 |
+
+답장 결제는 기존 `raw_inputs`·`spending_events`(출처가 메일·문자로 고정)를 바꾸지 않으려고 별도 테이블에 둔다. 리포트와 `pnpm db:summary`는 조회할 때 두 쪽을 같은 모양으로 합쳐 같은 정책(확정 결제만, 결제일 기준, 중복 조정)을 적용한다. 하나로 합치는 마이그레이션은 ROADMAP P2.
 
 `data/`는 샘플 데이터를 만드는 단계(Task 1)에서 생성한다. 실제 이메일과 문자는 `data/private/`에만 둔다.
 
@@ -114,12 +122,12 @@ Gmail 인증이 지연되면 익명화한 샘플 이메일로 AI 분석을 먼�
 pnpm install
 pnpm start       # 문자 수신 서버 실행 (0.0.0.0:3000, 아이폰 단축어용 주소 출력). 남은 분석 대기·실패 원본을 이어서 처리. SCHEDULER_ENABLED=true면 자동 실행도
 pnpm typecheck   # 타입 검사
-pnpm test        # 단위 테스트 (메일 파싱, 문자 API, 금액·시각 규칙, 저장·중복 방지)
+pnpm test        # 단위 테스트 (메일 파싱, 문자 API, 금액·시각 규칙, 저장·중복 방지, 리포트, 스케줄러, 답장 처리)
 pnpm gmail:auth  # Gmail OAuth 인증·재인증 (브라우저 필요)
 pnpm gmail:check # 실제 Gmail에서 주문 메일 조회 확인 (저장 안 함)
 pnpm gmail:sync  # 최근 14일 주문 메일을 DB에 저장하고 분석 (이미 저장한 메일은 건너뜀, --days N)
 pnpm db:process  # 대기·실패 원본 재처리 (Ollama 필요, 서버를 끈 상태에서만 실행)
-pnpm db:summary  # 저장된 소비 요약 (확정, 미분류, 미확인, 충전, 중복 후보, 결제 시각 미확인 건수·금액)
+pnpm db:summary  # 저장된 소비 요약 (확정, 미분류, 미확인, 충전, 중복 후보, 결제 시각 미확인, 답장 결제 건수·금액)
 pnpm ai:eval     # 익명화 샘플로 실제 Ollama 추출 정확도 측정
 pnpm sms:token   # 문자 API 토큰 생성 → .env 저장 → 클립보드 복사 (--rotate: 새로 발급)
 pnpm discord:send ["문구"]  # 디스코드 채널로 테스트 메시지 전송 (문구 생략 시 연결 확인 문구)
@@ -169,9 +177,44 @@ DAILY_REPORT_CRON=0 22 * * *   # 매일 22:00 일간 리포트 (비우면 끔)
 
 **종료와 재시작:** Ctrl+C를 누르면 앞으로의 실행을 멈추고(`scheduler.stop`) 서버와 DB를 닫는다. 이미 돌던 작업은 끝까지 가지 못할 수 있다. 분석 대기 중이던 원본은 `pending`·`processing`으로 남아 다음 시작 때 이어서 처리하고, 이때 로그에 `처리 오류 ... Error`가 한 줄 남을 수 있다(DB가 먼저 닫혀서). 재시작하면 날짜별 발송 기록이 남아 있어 이미 보낸 날짜는 다시 보내지 않는다.
 
+### 충전 질문 답장 (Task 9)
+
+`.env`에 다음을 넣고 `pnpm start`를 켜 두면 서버가 디스코드 채널의 메시지를 받는다. 기본은 꺼짐이다.
+
+```bash
+DISCORD_REPLY_ENABLED=true
+DISCORD_ALLOWED_USER_IDS=123456789012345678   # 답장을 처리할 내 디스코드 사용자 ID (쉼표로 여러 명)
+```
+
+먼저 Developer Portal > Bot에서 **Message Content Intent**를 켠다(`docs/discord-setup.md` 8장). 꺼져 있으면 서버 로그에 `disallowed_intents`가 나오고 답장 수신만 꺼진다. 받기는 보내기와 다른 디스코드 연결을 써서, 이 설정이 틀려도 22시 리포트와 충전 질문 발송은 그대로 나간다.
+
+**사용법:** MoneyLog의 `충전 #번호 사용처를 알려 주세요` 메시지(또는 그 뒤의 결과 안내 메시지)에 마우스 오른쪽 > **답장**으로 쓴다. 답장이 아닌 일반 메시지는 어느 충전인지 몰라 기록하지 않고 답장 방법을 안내한다.
+
+| 답장 예 | 처리 |
+|---|---|
+| `배민에서 23,000원 썼어` | 결제 1건 저장, 충전과 연결, 결제일 미확인 |
+| `배민 23000원, 다이소 5천원` | 결제 2건을 한 번에 저장 |
+| `어제 배민 23,000원` | 결제일 어제(답장 받은 날 기준)로 저장, 그날 합계에 들어감 |
+| `그냥 충전만 했어` / `나중에 알려줄게` | 결제 없이 상태만 기록, 충전은 미확인 그대로 |
+| `스타벅스에서 커피 마셨어` / `5000원 썼어` | 금액 또는 사용처가 없어 저장하지 않고 다시 물음 |
+| `배민 23000` / `5만원 충전해서 배민 23000원` | 다시 물음: 금액은 "원"이 붙어야 하고, 결제가 아닌 금액(충전액 등)이 함께 있으면 놓친 결제로 본다 |
+
+**흐름** (`src/integrations/topupReplies.ts`의 `handleReply`):
+
+1. `createDiscordReceiver`(`discord/receiver.ts`)가 `messageCreate` 이벤트를 받아 `toIncomingMessage`로 공통 모양으로 바꾼다. 답장은 서버 안에서 한 건씩 순서대로 처리한다.
+2. `isAcceptedMessage`(`core/reply.ts`): 봇·웹훅, 다른 채널, 허용하지 않은 사용자는 저장도 답도 하지 않는다.
+3. `findTopUpByMessage`: 답장한 원래 메시지 번호(`replyToId`)를 `topup_messages`에서 찾는다. 질문을 보낼 때 디스코드가 준 메시지 번호를 저장해 둔다(`askTopUpQuestion`).
+4. `claimReply`: 답장 원본을 `reply_messages`에 먼저 저장한다. 메시지 번호가 기본 키라 같은 답장이 두 번 와도 한 번만 처리한다.
+5. `interpretReplyWithOllama`: 의도(`payments`·`topup_only`·`later`·`unclear`)와 결제 목록을 JSON 형식을 강제해 받는다. 답장 안의 명령문은 데이터로만 본다.
+6. `decideReply`(`core/reply.ts`): AI가 낸 가맹점·금액·날짜 표현이 답장 원문에 실제로 있는지 확인한다(`5천원`은 `5000원`으로 바꿔 기존 금액 후보 추출 재사용). 하나라도 불명확하거나 답장의 금액 중 빠진 것이 있으면 **하나도 저장하지 않고** 다시 묻는다.
+7. `saveReplyPayments`: 결제 전부, 충전 연결, 답장 상태를 한 트랜잭션으로 저장한다. 실패하면 아무것도 남지 않고 "기록하지 않았어요"로 안내한다.
+8. 저장이 끝난 뒤에만 `Messenger.send`로 결과를 알린다. 결과 안내도 같은 충전에 묶어 두어 거기에 답장해도 이어진다.
+
+**지키는 것:** 충전 금액에서 소비를 빼 잔액을 계산하지 않는다. 한 번 답했다고 그 충전의 사용처가 다 확인됐다고 보지 않는다(충전은 계속 미확인, 추가 답장 가능). 결제일을 말하지 않으면 답장 시각이나 충전일로 채우지 않고 결제일 미확인(합계 제외)으로 둔다. 결제일이 있는 답장 결제는 같은 날짜·가맹점·금액의 메일·문자 결제와 "낮음, 날짜만 같음" 중복 후보로 표시되고 자동으로 빼지 않는다(PRD 7.2).
+
 ### 일간 리포트 흐름
 
-1. **SQL** (`listReportEvents`): 저장된 시각 형식이 섞여 있어(`+09:00`, `Z`, 날짜만) `date(x, '+9 hours')`로 KST 결제일을 만든 뒤 이번 달 1일~리포트 날짜를 조회한다. 결제일은 승인 시각이고, 없으면 주문일로 **잠정** 집계한다(리포트에 "주문일 기준 잠정"으로 구분, 결제일로 확정하지 않음). 수신 시각은 쓰지 않는다. 중복 후보는 전체를 읽는다(`listReportCandidates`).
+1. **SQL** (`listReportEvents`): 저장된 시각 형식이 섞여 있어(`+09:00`, `Z`, 날짜만) `date(x, '+9 hours')`로 KST 결제일을 만든 뒤 이번 달 1일~리포트 날짜를 조회한다. 결제일은 승인 시각이고, 없으면 주문일로 **잠정** 집계한다(리포트에 "주문일 기준 잠정"으로 구분, 결제일로 확정하지 않음). 수신 시각은 쓰지 않는다. 답장 결제(`reply_payments`)도 같은 모양으로 붙인다(번호는 음수, 리포트에 `답장 #R번호`). 중복 후보는 전체를 읽는다(`listReportCandidates`, 답장 후보는 `listReplyCandidates`가 조회 때 계산).
 2. **TypeScript core** (`src/core/report.ts`): 중복 조정 대상을 후보 전체로 한 번 정하고(일대일 높음 쌍의 문자 쪽), 확정 `PAYMENT`만 합산해 조정 전·조정액·잠정 합계와 카테고리별·미분류를 계산한다. 일간과 월간이 같은 함수를 쓴다.
 3. **Ollama** (선택): 숫자 없는 사실(카테고리 순서, 확인 필요 항목 이름)로 두 문장 요약. 숫자가 들어가면 버린다.
 4. **메신저**: 2000자 이하로 나눠 `Messenger.send`로 보낸다. 디스코드를 모르는 공통 인터페이스라 카카오톡으로 바꿔도 리포트 코드는 그대로다.
@@ -188,5 +231,6 @@ Gmail 설정, 토큰 만료와 재인증은 `docs/gmail-setup.md`, 아이폰 단
 4. OAuth2 URL Generator에서 scope `bot`, 권한 `View Channels`·`Send Messages`만(`permissions=3072`) 골라 테스트 서버에 추가한다
 5. 디스코드 개발자 모드를 켜고 채널 ID를 복사해 `DISCORD_CHANNEL_ID`에 넣는다
 6. `pnpm discord:send`로 `전송 성공`과 채널 메시지를 확인한다
+7. (답장 처리를 쓸 때만) Bot 화면에서 **Message Content Intent**를 켜고, 내 사용자 ID를 `DISCORD_ALLOWED_USER_IDS`에 넣는다
 
 인증 정보는 `.env.example`을 복사해 `.env`를 만들고 채운다. 문자 API 토큰(`SMS_API_TOKEN`)은 `pnpm sms:token`이 32바이트 랜덤 값으로 만들어 넣는다. 토큰을 화면에 출력하지 않고 클립보드로만 넘긴다. `.env`는 Git에 포함되지 않는다.

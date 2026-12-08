@@ -47,6 +47,12 @@ async function main(): Promise<void> {
     }
     console.log(`메일·문자 중복 후보: 높음 ${s.duplicateCandidates.high}, 낮음 ${s.duplicateCandidates.low} (금액 ${won(s.duplicateCandidates.amount)}, 확정 소비와 별개로 센다)`);
     console.log(`결제 시각 미확인 결제 ${s.paymentTimeUnknown}건 (승인·주문 시각 없음, 중복 후보 비교 제외)`);
+    const rp = s.replyPayments;
+    console.log(
+      `답장 결제(충전 사용처) 결제일 확인 ${rp.dated.count}건 ${won(rp.dated.amount)}, 결제일 미확인 ${rp.undated.count}건 ${won(rp.undated.amount)} (위 확정 소비와 별개), 메일·문자 중복 의심 ${rp.duplicateCandidates}건`,
+    );
+    const replyCounts = Object.entries(s.replies).map(([status, count]) => `${status} ${count}`).join(", ");
+    if (replyCounts) console.log(`답장 처리 상태: ${replyCounts}`);
   } finally {
     await messenger?.close();
     db.close();

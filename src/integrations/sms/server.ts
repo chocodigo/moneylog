@@ -8,15 +8,17 @@ import { isStrongToken } from "../../core/sms.ts";
 import { deliverDailyReport } from "../dailyReport.ts";
 import { openDatabase } from "../db/database.ts";
 import { expireReportRetries, markInterruptedReportDeliveries } from "../db/repository.ts";
-import { createDiscordMessenger, DISCORD_MAX_LENGTH, discordOptionsFromEnv, hasValidDiscordConfig } from "../discord/client.ts";
+import { createDiscordMessenger, DISCORD_MAX_LENGTH, discordOptionsFromEnv, hasValidDiscordConfig, type DiscordOptions } from "../discord/client.ts";
+import { createDiscordReceiver, replyReceiverConfigFromEnv, type Receiver } from "../discord/receiver.ts";
 import { databasePathFromEnv, duplicateConfigFromEnv, loadEnv } from "../env.ts";
 import { fetchOrderEmails } from "../gmail/client.ts";
 import { GmailAuthError, readGmailConfig, type GmailConfig } from "../gmail/oauth.ts";
 import { syncGmailOrders } from "../gmail/sync.ts";
-import { extractWithOllama, generateText, ollamaOptionsFromEnv } from "../ollama/client.ts";
+import { extractWithOllama, generateText, interpretReplyWithOllama, ollamaOptionsFromEnv } from "../ollama/client.ts";
 import { createProcessor, type Processor } from "../processing.ts";
 import { REPORT_RETRY_CRON, startScheduler, schedulerConfigFromEnv, type Job, type Scheduler } from "../scheduler.ts";
 import { askPendingTopUpQuestions } from "../topupQuestions.ts";
+import { handleReply } from "../topupReplies.ts";
 import { createSmsApp } from "./app.ts";
 import { createSqliteSmsStore, importLegacyInbox } from "./store.ts";
 
@@ -119,6 +121,41 @@ function startServerScheduler({ db, processor, messenger, ollama }: {
   return startScheduler(jobs);
 }
 
+// 충전 질문에 대한 사용자 답장 수신 (Task 9). DISCORD_REPLY_ENABLED=true이고 허용 사용자가 있을 때만 켠다
+// 수신 접속이 실패해도(인텐트 꺼짐 등) 서버, 문자 수집, 리포트·질문 발송은 그대로 돈다
+function startReplyReceiver({ db, messenger, discord, ollama }: {
+  db: DatabaseSync;
+  messenger: Messenger;
+  discord: DiscordOptions;
+  ollama: ReturnType<typeof ollamaOptionsFromEnv>;
+}): Receiver | null {
+  const config = replyReceiverConfigFromEnv();
+  if (!config.enabled) return null;
+  if (config.allowedUserIds.size === 0) {
+    console.log("DISCORD_ALLOWED_USER_IDS가 비어 있어 답장 수신을 끕니다. docs/discord-setup.md");
+    return null;
+  }
+  const access = { channelId: discord.channelId, allowedUserIds: config.allowedUserIds };
+  let chain: Promise<void> = Promise.resolve();
+  const receiver = createDiscordReceiver(discord, (message) => {
+    // 답장은 받은 순서대로 한 건씩 처리한다. 종료로 DB가 닫힌 뒤 들어온 것은 처리하지 않는다(원본도 저장 안 됨)
+    chain = chain
+      .then(async () => {
+        if (db.isOpen) await handleReply(db, message, { access, interpret: (text) => interpretReplyWithOllama(text, ollama), messenger });
+      })
+      .catch((error: unknown) => console.error(`답장 처리 오류 ${(error as Error).name}`));
+  });
+  receiver
+    .start()
+    .then(() => console.log(`디스코드 답장 수신 켜짐 (허용 사용자 ${config.allowedUserIds.size}명)`))
+    .catch((error: unknown) => {
+      const reason = (error as Error).message;
+      const hint = reason === "disallowed_intents" ? " Developer Portal > Bot에서 Message Content Intent를 켜세요." : "";
+      console.log(`디스코드 답장 수신을 켜지 못했습니다: ${reason}.${hint} 리포트·질문 발송은 영향 없음`);
+    });
+  return receiver;
+}
+
 export async function startSmsServer(): Promise<void> {
   loadEnv();
   const { host, port, token } = readSmsServerConfig();
@@ -155,11 +192,12 @@ export async function startSmsServer(): Promise<void> {
 
   // 포트를 잡은 뒤에 켠다. 서버가 이미 떠 있으면 위 listen에서 실패하므로 스케줄러가 두 벌 돌지 않는다
   const scheduler = startServerScheduler({ db, processor, messenger, ollama });
+  const receiver = startReplyReceiver({ db, messenger, discord, ollama });
 
   process.once("SIGINT", () => {
     void scheduler?.stop();
     server.close();
-    void messenger.close().finally(() => {
+    void Promise.all([receiver?.close(), messenger.close()]).finally(() => {
       db.close();
       console.log("\n서버를 종료했습니다.");
     });

@@ -6,6 +6,7 @@ import {
   finishTopUpQuestion,
   getTopUpQuestionTarget,
   listSendableTopUpQuestions,
+  recordTopUpMessage,
   type TopUpQuestionStatus,
 } from "./db/repository.ts";
 
@@ -29,6 +30,8 @@ export async function askTopUpQuestion(
   const outcome = await messenger.send(buildTopUpQuestion(target));
   const status = outcome.ok ? "sent" : isSafeToResend(outcome.error) ? "failed" : "uncertain";
   finishTopUpQuestion(db, eventId, status, outcome.ok ? null : outcome.error);
+  // 사용자가 이 질문에 답장하면 메시지 번호로 충전을 찾는다 (Task 9). 번호를 주지 않는 메신저면 답장을 연결할 수 없다
+  if (outcome.ok && outcome.messageId) recordTopUpMessage(db, outcome.messageId, eventId, "question");
   log(`충전 질문 #${eventId} ${status}${outcome.ok ? "" : ` ${outcome.error}`}`);
   return status;
 }

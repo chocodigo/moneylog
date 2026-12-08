@@ -28,7 +28,7 @@ MoneyLog가 디스코드 채널로 메시지를 보내도록 봇을 만든다. �
 
 1. **Public Bot**: 끈다 (다른 사람이 내 봇을 서버에 추가하지 못하게)
 2. **Requires OAuth2 Code Grant**: 끈 상태로 둔다
-3. **Privileged Gateway Intents** 세 개(Presence, Server Members, Message Content): **모두 끈다**. 지금은 보내기만 해서 필요 없다. 메시지를 읽는 기능(Task 9)을 만들 때 Message Content를 다시 검토한다
+3. **Privileged Gateway Intents** 세 개(Presence, Server Members, Message Content): **모두 끈다**. 충전 질문 답장 처리(Task 9)를 쓸 때만 Message Content 하나를 켠다(8장)
 4. **Save Changes**
 5. 위쪽 **Token** 영역의 **Reset Token** → 확인(2단계 인증 코드가 필요할 수 있음) → 토큰이 **한 번만** 보인다 → **Copy**
 6. 프로젝트의 `.env`를 편집기로 열어 `DISCORD_BOT_TOKEN=` 뒤에 붙여넣고 저장한다
@@ -69,6 +69,20 @@ pnpm discord:send "안녕하세요 테스트"  # 원하는 문구를 보낸다
 
 `전송 성공`이 나오고 채널에 메시지가 보이면 완료다. 실제 소비 내역은 테스트 문구로 쓰지 않는다.
 
+## 8. 충전 질문 답장 받기 (Task 9, 선택)
+
+MoneyLog가 보낸 `충전 #번호 사용처를 알려 주세요` 메시지에 답장(Reply)하면 실제 결제로 기록한다. 기본은 꺼져 있다.
+
+1. Developer Portal > **Bot** > Privileged Gateway Intents에서 **Message Content Intent**만 켜고 **Save Changes** (Presence, Server Members는 끈 채로). 서버 100개 미만 봇은 신청 없이 켤 수 있다
+2. 봇 권한은 그대로(`View Channels`, `Send Messages`, 3072). 결과 안내는 디스코드 답장 기능이 아니라 일반 메시지로 보내서 `Read Message History`가 필요 없다
+3. 디스코드 앱 개발자 모드에서 내 프로필 우클릭 → **사용자 ID 복사** → `.env`의 `DISCORD_ALLOWED_USER_IDS=`에 넣는다(여러 명은 쉼표). 이 목록에 없는 사람의 메시지는 저장도 답도 하지 않는다
+4. `.env`에 `DISCORD_REPLY_ENABLED=true`를 넣고 `pnpm start`. 로그에 `디스코드 답장 수신 켜짐`이 나오면 된다
+5. 질문 메시지에 마우스 오른쪽 → **답장** → `배민 23,000원` 같이 쓰면 결과 안내가 온다
+
+받기는 보내기와 **다른 연결**을 쓴다. Message Content가 꺼져 있으면 디스코드가 로그인을 거절하는데(`disallowed_intents`), 같은 연결이었다면 리포트와 충전 질문 발송까지 막혔을 것이다. 지금은 답장 수신만 꺼지고 나머지는 그대로다.
+
+이 기능 이전에 보낸 충전 질문은 메시지 번호가 저장돼 있지 않아 답장해도 연결되지 않는다(답장 방법 안내만 나감).
+
 ## 실패 시 점검
 
 실패하면 오류 종류와 점검할 곳만 출력한다. 토큰과 디스코드 원래 오류 메시지는 출력하지 않는다.
@@ -80,5 +94,6 @@ pnpm discord:send "안녕하세요 테스트"  # 원하는 문구를 보낸다
 | `channel_not_found` | 채널 ID가 틀림, 봇이 서버에 없음(5장), 비공개 채널이라 봇이 못 봄(6장), 음성·카테고리 ID를 넣음 |
 | `forbidden` | 채널은 보이지만 `메시지 보내기` 권한이 없음 → 채널 권한에서 봇 허용 |
 | `timeout`, `network` | 인터넷 연결 확인. 제한 시간은 `DISCORD_TIMEOUT_MS`(기본 15초) |
+| `disallowed_intents` (답장 수신만) | Developer Portal > Bot에서 Message Content Intent가 꺼져 있음 → 8장 |
 
 전송 요청은 자동으로 다시 보내지 않는다. 응답만 늦고 실제로는 전송된 경우 같은 메시지가 두 번 가는 것을 막기 위해서다.

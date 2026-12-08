@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { loadEnv } from "../env.ts";
+import { REPLY_SYSTEM_PROMPT, buildReplyUserPrompt, llmReplySchema, type LlmReply } from "../../core/reply.ts";
 import {
   EXTRACTION_SYSTEM_PROMPT,
   buildExtractionUserPrompt,
@@ -41,7 +42,18 @@ export async function extractWithOllama(source: SpendingSource, options: OllamaO
   return { ...outcome, durationMs: Date.now() - started };
 }
 
-async function requestOnce(source: SpendingSource, options: OllamaOptions): Promise<ExtractionOutcome> {
+function requestOnce(source: SpendingSource, options: OllamaOptions): Promise<ExtractionOutcome> {
+  return chatJson(llmExtractionSchema, responseFormat, EXTRACTION_SYSTEM_PROMPT, buildExtractionUserPrompt(source), options);
+}
+
+// 형식을 강제한 JSON 응답 한 번. 결제 추출과 답장 해석(Task 9)이 같이 쓴다
+async function chatJson<T>(
+  schema: z.ZodType<T>,
+  format: unknown,
+  system: string,
+  user: string,
+  options: OllamaOptions,
+): Promise<{ ok: true; data: T } | { ok: false; error: string }> {
   const doFetch = options.fetch ?? fetch;
   let response: Response;
   try {
@@ -54,11 +66,11 @@ async function requestOnce(source: SpendingSource, options: OllamaOptions): Prom
         stream: false,
         // qwen3.5는 사고 과정을 먼저 쓰면 응답이 몇 배 느려진다. 형식은 format으로 강제한다
         think: false,
-        format: responseFormat,
+        format,
         options: { temperature: 0, seed: 42, num_ctx: 8192 },
         messages: [
-          { role: "system", content: EXTRACTION_SYSTEM_PROMPT },
-          { role: "user", content: buildExtractionUserPrompt(source) },
+          { role: "system", content: system },
+          { role: "user", content: user },
         ],
       }),
     });
@@ -85,9 +97,18 @@ async function requestOnce(source: SpendingSource, options: OllamaOptions): Prom
   } catch {
     return { ok: false, error: "invalid_json" };
   }
-  const parsed = llmExtractionSchema.safeParse(json);
+  const parsed = schema.safeParse(json);
   if (!parsed.success) return { ok: false, error: "schema_mismatch" };
   return { ok: true, data: parsed.data };
+}
+
+const replyFormat = z.toJSONSchema(llmReplySchema);
+
+// 충전 질문에 대한 답장을 구조화한다 (Task 9). 형식 오류만 한 번 다시 묻는다. 값 검증은 core/reply.ts의 decideReply가 한다
+export async function interpretReplyWithOllama(text: string, options: OllamaOptions): Promise<{ ok: true; data: LlmReply } | { ok: false; error: string }> {
+  const ask = () => chatJson(llmReplySchema, replyFormat, REPLY_SYSTEM_PROMPT, buildReplyUserPrompt(text), options);
+  const first = await ask();
+  return !first.ok && RETRYABLE.has(first.error) ? ask() : first;
 }
 
 // 리포트 요약 문장을 쓴다. 형식 강제 없이 글만 받는다. 실패해도 throw하지 않고 오류 종류를 돌려준다
