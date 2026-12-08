@@ -1,0 +1,84 @@
+# Discord 봇 설정
+
+MoneyLog가 디스코드 채널로 메시지를 보내도록 봇을 만든다. 봇은 **채널 보기, 메시지 보내기** 두 권한만 쓴다.
+
+디스코드 화면의 메뉴 이름은 업데이트로 조금 바뀔 수 있다. 이름이 다르면 비슷한 위치의 항목을 찾는다.
+
+## 1. 테스트용 비공개 서버 만들기 (디스코드 앱)
+
+1. 디스코드 앱 왼쪽 서버 목록 아래 `+` (서버 추가) → **직접 만들기** → **나와 친구들을 위한 서버** → 이름 입력(예: `MoneyLog 테스트`) → 만들기
+2. 기본으로 생기는 `#일반` 채널을 써도 되고, 채널 옆 `+`로 텍스트 채널 `#moneylog`를 새로 만들어도 된다
+3. 다른 사람을 초대하지 않는다. 소비 내역이 올라오는 방이다
+
+## 2. 애플리케이션 만들기 (Developer Portal)
+
+1. https://discord.com/developers/applications 접속, 디스코드 계정으로 로그인
+2. 오른쪽 위 **New Application** → 이름 `MoneyLog` → 약관 동의 → **Create**
+3. **General Information** 화면이 열린다. 여기 있는 `Application ID`는 비밀값이 아니다. `Public Key`는 쓰지 않는다
+
+## 3. 설치 링크 끄기 (왼쪽 메뉴 Installation)
+
+봇을 나만 쓰도록 다음 단계에서 **Public Bot**을 끄려면, 먼저 기본 설치 링크를 없애야 한다 (켜져 있으면 Public Bot을 끌 수 없다는 오류가 난다).
+
+1. **Install Link**를 `None`으로 바꾼다
+2. **Installation Contexts**에서 `User Install` 체크를 끈다 (`Guild Install`은 그대로)
+3. 아래 **Save Changes**
+
+## 4. 봇 설정과 토큰 (왼쪽 메뉴 Bot)
+
+1. **Public Bot**: 끈다 (다른 사람이 내 봇을 서버에 추가하지 못하게)
+2. **Requires OAuth2 Code Grant**: 끈 상태로 둔다
+3. **Privileged Gateway Intents** 세 개(Presence, Server Members, Message Content): **모두 끈다**. 지금은 보내기만 해서 필요 없다. 메시지를 읽는 기능(Task 9)을 만들 때 Message Content를 다시 검토한다
+4. **Save Changes**
+5. 위쪽 **Token** 영역의 **Reset Token** → 확인(2단계 인증 코드가 필요할 수 있음) → 토큰이 **한 번만** 보인다 → **Copy**
+6. 프로젝트의 `.env`를 편집기로 열어 `DISCORD_BOT_TOKEN=` 뒤에 붙여넣고 저장한다
+
+토큰 주의:
+
+- 토큰은 봇의 비밀번호다. 이것만 있으면 누구나 내 봇으로 메시지를 보낼 수 있다
+- 채팅(AI 포함), 스크린샷, 터미널 출력, Git에 넣지 않는다. `.env`는 Git에서 제외되어 있다
+- 새어 나갔다고 의심되면 같은 화면에서 **Reset Token**을 다시 누른다. 이전 토큰은 즉시 무효가 된다
+- 공개 GitHub에 토큰이 올라가면 디스코드가 자동으로 토큰을 폐기한다. 그때는 `auth_failed`가 나므로 새로 발급한다
+- OAuth2 화면의 `Client Secret`과 헷갈리지 않는다. 봇 토큰은 Bot 화면에서만 나온다
+
+## 5. 봇을 서버에 추가 (왼쪽 메뉴 OAuth2 → OAuth2 URL Generator)
+
+1. **Scopes**에서 `bot`만 체크한다 (`applications.commands`는 지금 필요 없음)
+2. 아래 **Bot Permissions**에서 두 개만 체크한다
+   - General Permissions → `View Channels`
+   - Text Permissions → `Send Messages`
+3. `Administrator`는 체크하지 않는다. 맨 아래 생성된 URL의 `permissions=3072`인지 확인한다 (1024 + 2048)
+4. **Integration Type**이 보이면 `Guild Install`
+5. 생성된 URL을 복사해 브라우저에서 연다 → **서버에 추가**에서 1번의 테스트 서버 선택 → **계속하기** → 권한 두 개 확인 → **승인**
+6. 디스코드 서버 멤버 목록에 봇이 오프라인 상태로 보이면 성공이다 (MoneyLog가 실행 중일 때만 온라인)
+
+## 6. 채널 ID 복사 (디스코드 앱)
+
+1. 디스코드 **사용자 설정**(톱니바퀴) → **고급** → **개발자 모드** 켜기
+2. 메시지를 받을 텍스트 채널 이름에서 우클릭 → **채널 ID 복사**
+3. `.env`의 `DISCORD_CHANNEL_ID=` 뒤에 붙여넣는다 (17~20자리 숫자)
+
+비공개 채널이면 채널 설정 → 권한 → 멤버 또는 역할 추가에서 봇(MoneyLog 역할)을 추가하고 `채널 보기`, `메시지 보내기`를 허용한다.
+
+## 7. 전송 테스트
+
+```bash
+pnpm discord:send                   # 연결 확인 문구를 보낸다
+pnpm discord:send "안녕하세요 테스트"  # 원하는 문구를 보낸다
+```
+
+`전송 성공`이 나오고 채널에 메시지가 보이면 완료다. 실제 소비 내역은 테스트 문구로 쓰지 않는다.
+
+## 실패 시 점검
+
+실패하면 오류 종류와 점검할 곳만 출력한다. 토큰과 디스코드 원래 오류 메시지는 출력하지 않는다.
+
+| 오류 | 원인과 조치 |
+|---|---|
+| `config_missing` | `.env`의 토큰이 비었거나 채널 ID가 숫자가 아님. 연결을 시도하지 않는다 |
+| `auth_failed` | 토큰이 틀림, 재발급으로 무효, Client Secret을 넣음 → 4장에서 다시 발급 |
+| `channel_not_found` | 채널 ID가 틀림, 봇이 서버에 없음(5장), 비공개 채널이라 봇이 못 봄(6장), 음성·카테고리 ID를 넣음 |
+| `forbidden` | 채널은 보이지만 `메시지 보내기` 권한이 없음 → 채널 권한에서 봇 허용 |
+| `timeout`, `network` | 인터넷 연결 확인. 제한 시간은 `DISCORD_TIMEOUT_MS`(기본 15초) |
+
+전송 요청은 자동으로 다시 보내지 않는다. 응답만 늦고 실제로는 전송된 경우 같은 메시지가 두 번 가는 것을 막기 위해서다.

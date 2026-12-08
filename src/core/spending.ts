@@ -77,6 +77,7 @@ paid_amount
 - 실제로 카드나 계좌에서 빠져나간 최종 결제금액이다. 할인·포인트 사용을 뺀 뒤의 금액이다.
 - "결제금액", 결제상세의 "신용카드", 문자의 "출금", "승인" 금액이 여기에 해당한다.
 - 상품금액, 주문금액(할인 전 합계), 배송비, 할인액, 잔액은 paid_amount가 아니다.
+- TOP_UP이면 충전된 금액을 paid_amount에 쓴다. 충전 후 잔액은 아니다.
 
 amount_breakdown
 - items_total: 상품금액 합계, discount: 쿠폰 할인과 포인트 사용 합계, shipping_fee: 배송비, order_total: 주문금액(할인 전). 원문에 없으면 null.

@@ -87,6 +87,19 @@ CREATE TABLE IF NOT EXISTS topup_payment_links (
   created_at       TEXT NOT NULL,
   PRIMARY KEY (topup_event_id, payment_event_id)
 );
+
+-- 충전 사용처 질문 (PRD 8장). 충전 이벤트당 한 행이라 재처리·재시작해도 질문은 한 번만 만든다
+-- 이벤트 행을 재처리 때 덮어쓰므로(saveProcessed) 발송 상태는 spending_events가 아닌 여기에 둔다
+CREATE TABLE IF NOT EXISTS topup_questions (
+  topup_event_id INTEGER PRIMARY KEY REFERENCES spending_events(id),
+  -- pending: 보낼 차례, sending: 보내는 중(이 상태로 멈췄으면 전달됐는지 모름), sent: 보냄,
+  -- failed: 보내지 않은 게 확실한 실패(설정·권한 등, 다시 보냄), uncertain: 시간 초과 등 전달 여부를 모름(자동으로 다시 보내지 않음)
+  status         TEXT NOT NULL CHECK (status IN ('pending', 'sending', 'sent', 'failed', 'uncertain')),
+  attempts       INTEGER NOT NULL DEFAULT 0,
+  last_error     TEXT,
+  created_at     TEXT NOT NULL,
+  sent_at        TEXT
+);
 `;
 
 export function openDatabase(path: string = DEFAULT_DATABASE_PATH): DatabaseSync {

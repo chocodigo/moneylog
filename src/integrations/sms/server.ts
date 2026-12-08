@@ -3,9 +3,11 @@ import { networkInterfaces } from "node:os";
 import { promisify } from "node:util";
 import { isStrongToken } from "../../core/sms.ts";
 import { openDatabase } from "../db/database.ts";
+import { createDiscordMessenger, discordOptionsFromEnv, hasValidDiscordConfig } from "../discord/client.ts";
 import { databasePathFromEnv, duplicateConfigFromEnv, loadEnv } from "../env.ts";
 import { extractWithOllama, ollamaOptionsFromEnv } from "../ollama/client.ts";
 import { createProcessor } from "../processing.ts";
+import { askPendingTopUpQuestions } from "../topupQuestions.ts";
 import { createSmsApp } from "./app.ts";
 import { createSqliteSmsStore, importLegacyInbox } from "./store.ts";
 
@@ -43,7 +45,10 @@ export async function startSmsServer(): Promise<void> {
   const config = duplicateConfigFromEnv();
   const imported = await importLegacyInbox(db);
   const ollama = ollamaOptionsFromEnv();
-  const processor = createProcessor(db, { extract: (source) => extractWithOllama(source, ollama), model: ollama.model, config });
+  // 충전 사용처 질문용. 디스코드 설정이 없으면 질문은 failed(config_missing)로 남고 충전 데이터는 그대로 저장된다
+  const discord = discordOptionsFromEnv();
+  const messenger = createDiscordMessenger(discord);
+  const processor = createProcessor(db, { extract: (source) => extractWithOllama(source, ollama), model: ollama.model, config, messenger });
   const app = createSmsApp({ token, store: createSqliteSmsStore(db, config), onSaved: (id) => void processor.enqueue(id) });
 
   const server = app.listen(port, host);
@@ -58,13 +63,19 @@ export async function startSmsServer(): Promise<void> {
   console.log("아이폰 단축어 주소 (같은 Wi-Fi):");
   for (const url of await shortcutUrls(port)) console.log(`  ${url}`);
   console.log("평문 HTTP입니다. 집의 개인 Wi-Fi나 개인 핫스팟에서만 켜 두고, 다른 네트워크에서는 끄세요 (Ctrl+C).\n");
+  if (!hasValidDiscordConfig(discord)) console.log("디스코드 설정이 없어 충전 질문을 보내지 못합니다 (충전은 저장됨). docs/discord-setup.md");
 
-  // 서버가 꺼져 있는 동안 남은 대기·실패 원본을 이어서 처리한다
-  void processor.enqueueBacklog();
+  // 서버가 꺼져 있는 동안 남은 대기·실패 원본을 이어서 처리하고, 못 보낸 충전 질문을 보낸다
+  void processor
+    .enqueueBacklog()
+    .then(() => askPendingTopUpQuestions(db, messenger))
+    .catch((error: unknown) => console.error(`충전 질문 오류 ${(error as Error).name}`));
 
   process.once("SIGINT", () => {
     server.close();
-    db.close();
-    console.log("\n서버를 종료했습니다.");
+    void messenger.close().finally(() => {
+      db.close();
+      console.log("\n서버를 종료했습니다.");
+    });
   });
 }

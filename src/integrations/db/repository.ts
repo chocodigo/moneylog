@@ -239,6 +239,14 @@ export function saveProcessed(
     for (const c of candidates) {
       insert.run(c.emailEventId, c.smsEventId, c.likelihood, c.timeGapSeconds, c.emailTimeKind, c.smsTimeKind, c.amount, c.merchantNormalized, new Date().toISOString());
     }
+    // 충전이면 사용처 질문을 같은 트랜잭션에서 예약한다. 충전은 저장됐는데 질문이 없는 상태가 생기지 않는다
+    // 재처리하면 이미 있는 행이라 무시되어 질문이 두 번 생기지 않는다
+    if (record.eventType === "TOP_UP") {
+      db.prepare("INSERT OR IGNORE INTO topup_questions (topup_event_id, status, created_at) VALUES (?, 'pending', ?)").run(
+        event.id,
+        new Date().toISOString(),
+      );
+    }
     db.prepare("UPDATE raw_inputs SET status = 'processed', last_error = NULL WHERE id = ?").run(raw.id);
     return { eventId: event.id, candidates };
   });
@@ -248,6 +256,62 @@ export function linkTopUp(db: DatabaseSync, topUpEventId: number, paymentEventId
   db.prepare(
     "INSERT OR REPLACE INTO topup_payment_links (topup_event_id, payment_event_id, amount, created_at) VALUES (?, ?, ?, ?)",
   ).run(topUpEventId, paymentEventId, amount, new Date().toISOString());
+}
+
+export type TopUpQuestionStatus = "pending" | "sending" | "sent" | "failed" | "uncertain";
+
+// 지금 보낼 수 있는 충전 질문. 재처리로 충전이 아닌 유형이 된 이벤트는 빠진다
+// includeUncertain: 전달 여부를 모르는 질문(uncertain, 처리 중 멈춘 sending)도 다시 보낸다. 수동 명령에서만 쓴다
+export function listSendableTopUpQuestions(db: DatabaseSync, { includeUncertain = false } = {}): number[] {
+  const statuses = includeUncertain ? "'pending', 'failed', 'uncertain', 'sending'" : "'pending', 'failed'";
+  const rows = db
+    .prepare(
+      `SELECT q.topup_event_id AS id FROM topup_questions q JOIN spending_events e ON e.id = q.topup_event_id
+       WHERE e.event_type = 'TOP_UP' AND q.status IN (${statuses}) ORDER BY q.topup_event_id`,
+    )
+    .all() as Row[];
+  return rows.map((row) => Number(row.id));
+}
+
+// 보내기 전에 행을 sending으로 바꿔 선점한다. 바꾼 행이 없으면(이미 보냈거나 다른 쪽이 보내는 중) false
+// SQLite UPDATE는 한 번에 한 쪽만 성공하므로 서버와 수동 명령이 동시에 돌아도 한 번만 보낸다
+export function claimTopUpQuestion(db: DatabaseSync, eventId: number, { includeUncertain = false } = {}): boolean {
+  const statuses = includeUncertain ? "'pending', 'failed', 'uncertain', 'sending'" : "'pending', 'failed'";
+  const result = db
+    .prepare(
+      `UPDATE topup_questions SET status = 'sending', attempts = attempts + 1
+       WHERE topup_event_id = ? AND status IN (${statuses})
+       AND EXISTS (SELECT 1 FROM spending_events e WHERE e.id = topup_event_id AND e.event_type = 'TOP_UP')`,
+    )
+    .run(eventId);
+  return Number(result.changes) === 1;
+}
+
+export function finishTopUpQuestion(db: DatabaseSync, eventId: number, status: "sent" | "failed" | "uncertain", error: string | null): void {
+  db.prepare(
+    "UPDATE topup_questions SET status = ?, last_error = ?, sent_at = CASE WHEN ? = 'sent' THEN ? ELSE sent_at END WHERE topup_event_id = ?",
+  ).run(status, error, status, new Date().toISOString(), eventId);
+}
+
+export function getTopUpQuestionTarget(
+  db: DatabaseSync,
+  eventId: number,
+): { eventId: number; merchant: string | null; amount: number | null; approvedAt: string | null; receivedAt: string | null } | null {
+  const row = db.prepare("SELECT * FROM spending_events WHERE id = ? AND event_type = 'TOP_UP'").get(eventId) as Row | undefined;
+  if (!row) return null;
+  return {
+    eventId,
+    merchant: (row.merchant as string | null) ?? null,
+    amount: row.amount === null ? null : Number(row.amount),
+    approvedAt: (row.approved_at as string | null) ?? null,
+    receivedAt: (row.received_at as string | null) ?? null,
+  };
+}
+
+export function getTopUpQuestion(db: DatabaseSync, eventId: number): { status: TopUpQuestionStatus; attempts: number; lastError: string | null } | null {
+  const row = db.prepare("SELECT * FROM topup_questions WHERE topup_event_id = ?").get(eventId) as Row | undefined;
+  if (!row) return null;
+  return { status: row.status as TopUpQuestionStatus, attempts: Number(row.attempts), lastError: (row.last_error as string | null) ?? null };
 }
 
 export interface StoredEvent {
@@ -300,6 +364,8 @@ export interface SpendingSummary {
   // 승인 시각도 시:분 있는 주문 시각도 없는 결제. 결제 시각 미확인이라 메일·문자 중복 후보 비교에서 빠진다
   paymentTimeUnknown: number;
   raw: Record<RawStatus, number>;
+  // 충전 사용처 질문 발송 상태별 건수 (지금도 충전인 이벤트만)
+  topUpQuestions: Record<TopUpQuestionStatus, number>;
 }
 
 export function summarize(db: DatabaseSync): SpendingSummary {
@@ -324,6 +390,15 @@ export function summarize(db: DatabaseSync): SpendingSummary {
   for (const row of db.prepare("SELECT status, COUNT(*) AS count FROM raw_inputs GROUP BY status").all() as Row[]) {
     raw[row.status as RawStatus] = Number(row.count);
   }
+  const topUpQuestions: Record<TopUpQuestionStatus, number> = { pending: 0, sending: 0, sent: 0, failed: 0, uncertain: 0 };
+  for (const row of db
+    .prepare(
+      `SELECT q.status, COUNT(*) AS count FROM topup_questions q JOIN spending_events e ON e.id = q.topup_event_id
+       WHERE e.event_type = 'TOP_UP' GROUP BY q.status`,
+    )
+    .all() as Row[]) {
+    topUpQuestions[row.status as TopUpQuestionStatus] = Number(row.count);
+  }
   return {
     confirmed: bucket(`SELECT COUNT(*) AS count, SUM(amount) AS amount FROM spending_events WHERE ${confirmedWhere}`),
     uncategorized: bucket(`SELECT COUNT(*) AS count, SUM(amount) AS amount FROM spending_events WHERE ${confirmedWhere} AND classification = '미분류'`),
@@ -336,5 +411,6 @@ export function summarize(db: DatabaseSync): SpendingSummary {
       "SELECT COUNT(*) AS count FROM spending_events WHERE event_type = 'PAYMENT' AND COALESCE(approved_at, '') NOT LIKE '%T%' AND COALESCE(ordered_at, '') NOT LIKE '%T%'",
     ).count,
     raw,
+    topUpQuestions,
   };
 }

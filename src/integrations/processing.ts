@@ -1,7 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { DuplicateConfig } from "../core/duplicates.ts";
+import type { Messenger } from "../core/messenger.ts";
 import { finalizeExtraction, type ExtractionOutcome, type SpendingSource } from "../core/spending.ts";
 import { getRawInput, listProcessable, markFailed, markProcessing, saveProcessed, sourceFromRaw } from "./db/repository.ts";
+import { askTopUpQuestion } from "./topupQuestions.ts";
 
 export type Extractor = (source: SpendingSource) => Promise<ExtractionOutcome>;
 
@@ -13,6 +15,8 @@ export interface ProcessorOptions {
   maxAttempts?: number;
   // 본문·가맹점은 남기지 않는다. 원본 ID와 상태만
   log?: (line: string) => void;
+  // 있으면 충전(TOP_UP)을 저장한 직후 사용처 질문을 보낸다 (PRD 8장). 없으면 질문은 pending으로 남는다
+  messenger?: Messenger;
 }
 
 export interface Processor {
@@ -23,7 +27,7 @@ export interface Processor {
 
 // 원본 저장과 AI 분석을 떼어 놓는다. 저장은 요청 안에서 끝내고, 분석은 한 건씩 순서대로 한다 (Ollama 한 건 약 5초)
 // AI가 실패해도 원본은 failed로 남아 재처리할 수 있고, 판별 불가(UNKNOWN)로 확정 저장하지 않는다
-export function createProcessor(db: DatabaseSync, { extract, model, config, maxAttempts = 3, log = console.log }: ProcessorOptions): Processor {
+export function createProcessor(db: DatabaseSync, { extract, model, config, maxAttempts = 3, log = console.log, messenger }: ProcessorOptions): Processor {
   let chain: Promise<void> = Promise.resolve();
 
   async function processOne(id: string): Promise<void> {
@@ -43,8 +47,16 @@ export function createProcessor(db: DatabaseSync, { extract, model, config, maxA
       return;
     }
     const record = finalizeExtraction(source, outcome);
-    const { candidates } = saveProcessed(db, { ...raw, attempts: raw.attempts + 1 }, record, model, config);
+    const { eventId, candidates } = saveProcessed(db, { ...raw, attempts: raw.attempts + 1 }, record, model, config);
     log(`처리 완료 ${raw.source} ${id} ${record.eventType} ${record.confirmation} ${record.classification ?? "-"} 중복후보 ${candidates.length}`);
+    if (record.eventType === "TOP_UP" && messenger) {
+      // 저장은 이미 끝났다. 질문 쪽 오류가 아래 enqueue의 catch로 가면 처리된 원본이 failed로 바뀌므로 여기서 막는다
+      try {
+        await askTopUpQuestion(db, messenger, eventId, { log });
+      } catch (error) {
+        log(`충전 질문 #${eventId} 오류 ${(error as Error).name}`);
+      }
+    }
   }
 
   const enqueue = (id: string): Promise<void> => {

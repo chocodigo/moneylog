@@ -18,13 +18,16 @@
 - **AI 추출·분류(Task 4) 완료.** 로컬 Ollama(qwen3.5:9b)가 메일·문자에서 소비 정보를 뽑고, 금액은 원문에서 규칙으로 뽑은 후보와 교차 검증한다. 결제 확정(금액·유형)과 분류 상태(분류됨/미분류)는 따로 판단하며, 미분류 결제도 금액이 맞으면 확정 소비에 들어간다.
 - **SQLite 저장과 중복 방지(Task 5, 5-1) 구현.** 원본을 먼저 저장하고 응답한 뒤 AI 분석을 한 건씩 돌린다. AI가 실패해도 원본은 `failed`로 남고 서버 재시작 때나 `pnpm db:process`로 다시 처리한다. 같은 출처의 같은 입력은 AI 호출 전에 걸러내고(원본은 보존), 같은 결제의 메일·문자는 중복 후보(승인·주문 시각 기준 5분 이내 높음, 60분 이내 낮음)로 표시만 한다. 실제 Gmail 15건과 문자 2건으로 전체 흐름(수집 → AI 분석 → 저장 → 재수집 중복 방지)을 확인했다. 리포트에서 중복 후보를 어떻게 셀지는 PRD 9.1장(구현은 Task 8).
 
-진행 상황의 기준은 `docs/ROADMAP.md`다. 디스코드 봇, 리포트, 스케줄러는 아직 없다.
+- **디스코드 봇(Task 6) 완료.** `pnpm discord:send`로 지정한 채널에 테스트 메시지를 보낸다(실제 채널 수신 확인). 봇 권한은 채널 보기·메시지 보내기 두 개뿐이다. 설정은 `docs/discord-setup.md`.
+- **카카오페이 충전 처리(Task 7) 구현, 디스코드 질문 수신 확인, 실제 충전 문자 확인 전.** 충전 문자는 `TOP_UP`·미확인으로 저장해 소비 합계에서 빼고, 디스코드로 사용처와 금액을 묻는다. 질문은 충전당 한 번만 보내고(재처리·재시작·재전송에도), 보내기에 실패해도 충전은 저장된 채 다음 서버 시작이나 `pnpm topup:ask`로 다시 보낸다. 답장 처리는 Task 9.
+
+진행 상황의 기준은 `docs/ROADMAP.md`다. 리포트, 충전 질문 답장 처리, 스케줄러는 아직 없다.
 
 ## 메신저 전략
 
 - **최종 목표: 카카오톡.** KakaoTalk Bot API 제휴 승인 후 연동한다.
 - **Discord: 중간 공유(MVP)용 메신저.** 승인 전에도 메시지와 버튼 상호작용을 검증할 수 있어 먼저 사용한다. 카카오톡 연동은 중간 공유 이후(Phase 4)다.
-- 메신저는 교체 가능해야 하므로 핵심 로직은 특정 메신저를 모른다.
+- 메신저는 교체 가능해야 하므로 핵심 로직은 특정 메신저를 모른다. 보내는 쪽은 `src/core/messenger.ts`의 `Messenger`(`send`, `close`)만 쓰고, 디스코드 구현은 `src/integrations/discord/`에 있다. 카카오톡은 같은 모양의 구현을 `src/integrations/kakao/`에 만들고 생성하는 곳만 바꾼다.
 
 ## 통합 계획
 
@@ -39,7 +42,7 @@ Node.js, TypeScript, pnpm, Gmail API, Express (문자 수신 API), Ollama (qwen3
 
 SQLite는 Node 26 내장 `node:sqlite`를 쓴다. 테이블 4개와 쿼리 몇 개뿐이라 Drizzle ORM은 도입하지 않았다. 설치는 각 Task에서 필요할 때 한다.
 
-현재 설치된 것은 `typescript`, `tsx`, `@types/node`, `postal-mime`(메일 MIME 파싱), `express`·`@types/express`(문자 수신 서버), `zod`(입력 검증)이다. Gmail API, OAuth, Ollama는 라이브러리 없이 `fetch`로 호출한다. 나머지는 필요한 단계에서 설치한다.
+현재 설치된 것은 `typescript`, `tsx`, `@types/node`, `postal-mime`(메일 MIME 파싱), `express`·`@types/express`(문자 수신 서버), `zod`(입력 검증), `discord.js`(디스코드 봇)이다. Gmail API, OAuth, Ollama는 라이브러리 없이 `fetch`로 호출한다. 나머지는 필요한 단계에서 설치한다.
 
 ## 설계 원칙
 
@@ -54,8 +57,8 @@ SQLite는 Node 26 내장 `node:sqlite`를 쓴다. 테이블 4개와 쿼리 몇 �
 
 ```
 src/
-├─ core/           핵심 로직 (추출 검증, 금액·시각 규칙, 중복 판정). 외부 서비스를 모른다
-├─ integrations/   Gmail, Ollama, 문자 서버, SQLite(db/), 분석 큐(processing.ts)
+├─ core/           핵심 로직 (추출 검증, 금액·시각 규칙, 중복 판정, 메신저 인터페이스). 외부 서비스를 모른다
+├─ integrations/   Gmail, Ollama, 문자 서버, SQLite(db/), 분석 큐(processing.ts), Discord(discord/)
 └─ index.ts        진입점
 data/
 ├─ samples/        가상 샘플 이메일·문자 (Git 포함)
@@ -112,8 +115,21 @@ pnpm db:process  # 대기·실패 원본 재처리 (Ollama 필요, 서버를 끈
 pnpm db:summary  # 저장된 소비 요약 (확정, 미분류, 미확인, 충전, 중복 후보, 결제 시각 미확인 건수·금액)
 pnpm ai:eval     # 익명화 샘플로 실제 Ollama 추출 정확도 측정
 pnpm sms:token   # 문자 API 토큰 생성 → .env 저장 → 클립보드 복사 (--rotate: 새로 발급)
+pnpm discord:send ["문구"]  # 디스코드 채널로 테스트 메시지 전송 (문구 생략 시 연결 확인 문구)
+pnpm topup:ask [--resend-uncertain]  # 못 보낸 충전 사용처 질문 발송 (옵션: 전달 여부를 모르는 질문도 다시 보냄, 중복 가능)
 ```
 
 Gmail 설정, 토큰 만료와 재인증은 `docs/gmail-setup.md`, 아이폰 단축어 연결과 요청 실패 점검은 `docs/sms-shortcut-setup.md`를 본다.
+
+### Discord 설정
+
+자세한 화면별 안내와 오류 점검표는 `docs/discord-setup.md`에 있다. 요약:
+
+1. 디스코드 앱에서 테스트용 비공개 서버와 텍스트 채널을 만든다
+2. Developer Portal에서 애플리케이션을 만들고, Installation의 설치 링크를 `None`으로 바꾼 뒤 Bot 화면에서 Public Bot과 특권 인텐트 3개를 모두 끈다
+3. Bot 화면의 **Reset Token** 값을 `.env`의 `DISCORD_BOT_TOKEN`에 편집기로 직접 넣는다 (채팅·스크린샷·Git 금지)
+4. OAuth2 URL Generator에서 scope `bot`, 권한 `View Channels`·`Send Messages`만(`permissions=3072`) 골라 테스트 서버에 추가한다
+5. 디스코드 개발자 모드를 켜고 채널 ID를 복사해 `DISCORD_CHANNEL_ID`에 넣는다
+6. `pnpm discord:send`로 `전송 성공`과 채널 메시지를 확인한다
 
 인증 정보는 `.env.example`을 복사해 `.env`를 만들고 채운다. 문자 API 토큰(`SMS_API_TOKEN`)은 `pnpm sms:token`이 32바이트 랜덤 값으로 만들어 넣는다. 토큰을 화면에 출력하지 않고 클립보드로만 넘긴다. `.env`는 Git에 포함되지 않는다.
