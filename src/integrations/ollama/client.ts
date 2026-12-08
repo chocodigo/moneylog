@@ -90,6 +90,39 @@ async function requestOnce(source: SpendingSource, options: OllamaOptions): Prom
   return { ok: true, data: parsed.data };
 }
 
+// 리포트 요약 문장을 쓴다. 형식 강제 없이 글만 받는다. 실패해도 throw하지 않고 오류 종류를 돌려준다
+export async function generateText(
+  system: string,
+  user: string,
+  options: OllamaOptions,
+): Promise<{ ok: true; text: string } | { ok: false; error: string }> {
+  const doFetch = options.fetch ?? fetch;
+  try {
+    const response = await doFetch(`${options.host}/api/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: AbortSignal.timeout(options.timeoutMs),
+      body: JSON.stringify({
+        model: options.model,
+        stream: false,
+        think: false,
+        options: { temperature: 0, seed: 42 },
+        messages: [
+          { role: "system", content: system },
+          { role: "user", content: user },
+        ],
+      }),
+    });
+    if (!response.ok) return { ok: false, error: `http_${response.status}` };
+    const body = (await response.json()) as { message?: { content?: unknown } };
+    const content = body.message?.content;
+    return typeof content === "string" && content.trim() !== "" ? { ok: true, text: content } : { ok: false, error: "empty_response" };
+  } catch (error) {
+    const name = (error as Error).name;
+    return { ok: false, error: name === "TimeoutError" || name === "AbortError" ? "timeout" : "connection_failed" };
+  }
+}
+
 // 메일·문자 한 건을 AI로 분석하고 원문과 교차 검증한 소비 데이터를 만든다
 export async function analyzeSpending(
   source: SpendingSource,

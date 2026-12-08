@@ -11,6 +11,7 @@ import {
   type DuplicateConfig,
 } from "../../core/duplicates.ts";
 import type { EmailMessage } from "../../core/email.ts";
+import type { ReportCandidate, ReportEvent } from "../../core/report.ts";
 import type { SmsRecord } from "../../core/sms.ts";
 import type { EventType, SpendingRecord, SpendingSource } from "../../core/spending.ts";
 import { DEFAULT_USER_ID, transaction } from "./database.ts";
@@ -343,6 +344,72 @@ export function listEvents(db: DatabaseSync): StoredEvent[] {
     classification: (row.classification as StoredEvent["classification"]) ?? null,
     confirmation: row.confirmation as StoredEvent["confirmation"],
     countsTowardTotal: row.counts_toward_total === 1,
+  }));
+}
+
+// 리포트용 이벤트 조회 (PRD 9장). 날짜 계산은 SQL에서 한 번만 한다
+// 저장된 시각은 형식이 섞여 있다: 승인 시각 "...+09:00", 날짜만 있는 주문일자 "2026-12-06", 수신 시각 "...Z"(UTC)
+// 문자열 그대로 범위 비교하면 틀리므로 date(x, '+9 hours')로 KST 날짜 하나를 만든 뒤 그 값으로 거른다
+// 날짜만 있는 값은 이미 한국 날짜라 그대로 쓴다. 결제일은 승인 → 주문 시각이고, 수신 시각은 결제일로 쓰지 않는다
+const KST_DATE = (column: string) => `CASE WHEN ${column} LIKE '%T%' THEN date(${column}, '+9 hours') ELSE date(${column}) END`;
+const KST_TIME = (column: string) => `CASE WHEN ${column} LIKE '%T%' THEN strftime('%H:%M', ${column}, '+9 hours') END`;
+
+// from~to(KST, 양끝 포함)에 결제일이 있는 이벤트와, 결제일이 없지만 그 사이에 받은 이벤트
+export function listReportEvents(db: DatabaseSync, from: string, to: string): ReportEvent[] {
+  const rows = db
+    .prepare(
+      `SELECT * FROM (
+         SELECT e.*, q.status AS question_status,
+           COALESCE(${KST_DATE("e.approved_at")}, ${KST_DATE("e.ordered_at")}) AS paid_date,
+           COALESCE(${KST_TIME("e.approved_at")}, ${KST_TIME("e.ordered_at")}) AS paid_time,
+           date(r.received_at, '+9 hours') AS received_date
+         FROM spending_events e
+         JOIN raw_inputs r ON r.id = e.raw_input_id
+         LEFT JOIN topup_questions q ON q.topup_event_id = e.id
+       )
+       WHERE paid_date BETWEEN ? AND ? OR (paid_date IS NULL AND received_date BETWEEN ? AND ?)
+       ORDER BY paid_date, paid_time, id`,
+    )
+    .all(from, to, from, to) as Row[];
+  return rows.map((row) => {
+    const detail = JSON.parse(row.detail as string) as SpendingRecord;
+    return {
+      id: Number(row.id),
+      source: row.source as ReportEvent["source"],
+      eventType: row.event_type as EventType,
+      merchant: (row.merchant as string | null) ?? null,
+      items: detail.items.map((item) => item.name),
+      amount: row.amount === null ? null : Number(row.amount),
+      llmAmount: row.llm_amount === null ? null : Number(row.llm_amount),
+      category: (row.category as string | null) ?? null,
+      countsTowardTotal: row.counts_toward_total === 1,
+      paidDate: (row.paid_date as string | null) ?? null,
+      paidTime: (row.paid_time as string | null) ?? null,
+      receivedDate: row.received_date as string,
+      reasons: detail.unconfirmedReasons,
+      topUpQuestion: (row.question_status as string | null) ?? null,
+    };
+  });
+}
+
+// 중복 후보 전체. 일대일인지 다대다인지는 전체를 봐야 알 수 있어 날짜로 거르지 않는다
+export function listReportCandidates(db: DatabaseSync): ReportCandidate[] {
+  const rows = db
+    .prepare(
+      `SELECT c.*, (em.counts_toward_total = 1 AND sm.counts_toward_total = 1) AS both_counted
+       FROM duplicate_candidates c
+       JOIN spending_events em ON em.id = c.email_event_id
+       JOIN spending_events sm ON sm.id = c.sms_event_id
+       ORDER BY c.email_event_id, c.sms_event_id`,
+    )
+    .all() as Row[];
+  return rows.map((row) => ({
+    emailEventId: Number(row.email_event_id),
+    smsEventId: Number(row.sms_event_id),
+    likelihood: row.likelihood as ReportCandidate["likelihood"],
+    amount: Number(row.amount),
+    merchantNormalized: row.merchant_normalized as string,
+    bothCounted: row.both_counted === 1,
   }));
 }
 
