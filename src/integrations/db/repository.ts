@@ -18,7 +18,8 @@ import type { ReplyPayment } from "../../core/reply.ts";
 import type { ReplyCandidate, ReportCandidate, ReportEvent } from "../../core/report.ts";
 import type { SmsRecord } from "../../core/sms.ts";
 import type { IncomingMessage } from "../../core/messenger.ts";
-import type { EventType, SpendingRecord, SpendingSource } from "../../core/spending.ts";
+import type { Category, EventType, SpendingRecord, SpendingScope, SpendingSource } from "../../core/spending.ts";
+import type { CategoryTarget, ParsedButton, TargetKind } from "../../core/classification.ts";
 import { DEFAULT_USER_ID, transaction } from "./database.ts";
 
 export type RawStatus = "pending" | "processing" | "processed" | "failed" | "duplicate";
@@ -410,6 +411,162 @@ export function listReplyPayments(db: DatabaseSync): { id: number; replyMessageI
   }));
 }
 
+// ── 카테고리 선택 버튼 (Task 10) ──
+
+export type CategoryRequestStatus = "pending" | "sending" | "sent" | "failed" | "uncertain";
+export interface CategoryTargetRef {
+  kind: TargetKind;
+  id: number;
+}
+
+// 분류를 물어야 하는 실제 결제: PAYMENT인데 AI가 카테고리를 못 정했고, 사용자도 아직 고르지 않았다
+// 금액 미확인 결제도 포함한다 (분류는 해도 합계에는 그대로 안 들어간다). col은 대상 번호를 가리키는 SQL 식
+function needsCategory(kind: TargetKind, col: string): string {
+  const target =
+    kind === "event"
+      ? `EXISTS (SELECT 1 FROM spending_events x WHERE x.id = ${col} AND x.event_type = 'PAYMENT' AND (x.category IS NULL OR x.classification = '미분류'))`
+      : `EXISTS (SELECT 1 FROM reply_payments x JOIN reply_messages m ON m.message_id = x.reply_message_id WHERE x.id = ${col} AND m.status = 'recorded' AND x.category IS NULL)`;
+  return `${target} AND NOT EXISTS (SELECT 1 FROM category_overrides o WHERE o.target_kind = '${kind}' AND o.target_id = ${col} AND o.category IS NOT NULL)`;
+}
+
+// 대상이 지금도 분류할 수 있는 결제인지 (잘못된 번호, 재처리로 결제가 아니게 된 이벤트, 저장 안 된 답장은 false)
+function categoryTargetExists(db: DatabaseSync, { kind, id }: CategoryTargetRef): boolean {
+  const sql =
+    kind === "event"
+      ? "SELECT 1 FROM spending_events WHERE id = ? AND event_type = 'PAYMENT'"
+      : "SELECT 1 FROM reply_payments p JOIN reply_messages m ON m.message_id = p.reply_message_id WHERE p.id = ? AND m.status = 'recorded'";
+  return db.prepare(sql).get(id) !== undefined;
+}
+
+// 분류 요청 행을 만든다. 대상당 한 행이라 여러 번 불려도 요청은 하나다. 분류가 필요 없는 대상이면 만들지 않는다
+export function ensureCategoryRequest(db: DatabaseSync, { kind, id }: CategoryTargetRef): boolean {
+  const result = db
+    .prepare(
+      `INSERT OR IGNORE INTO category_requests (target_kind, target_id, status, created_at)
+       SELECT ?, ?, 'pending', ? WHERE ${needsCategory(kind, "?")}`,
+    )
+    .run(kind, id, new Date().toISOString(), id, id);
+  return Number(result.changes) === 1;
+}
+
+// 기능 이전에 저장된 미분류 결제까지 요청 행을 만든다. 수동 명령(pnpm classify:ask --all)에서만 쓴다
+export function createMissingCategoryRequests(db: DatabaseSync): number {
+  const now = new Date().toISOString();
+  const events = db
+    .prepare(`INSERT OR IGNORE INTO category_requests (target_kind, target_id, status, created_at) SELECT 'event', s.id, 'pending', ? FROM spending_events s WHERE ${needsCategory("event", "s.id")}`)
+    .run(now);
+  const replies = db
+    .prepare(`INSERT OR IGNORE INTO category_requests (target_kind, target_id, status, created_at) SELECT 'reply', s.id, 'pending', ? FROM reply_payments s WHERE ${needsCategory("reply", "s.id")}`)
+    .run(now);
+  return Number(events.changes) + Number(replies.changes);
+}
+
+const REQUEST_STILL_NEEDED = `((target_kind = 'event' AND ${needsCategory("event", "category_requests.target_id")})
+  OR (target_kind = 'reply' AND ${needsCategory("reply", "category_requests.target_id")}))`;
+
+// 보낼 수 있는 요청. 그사이 분류가 정해진 결제(재처리로 AI가 분류, 사용자가 이미 고름)는 빠진다
+export function listSendableCategoryRequests(db: DatabaseSync, { includeUncertain = false } = {}): CategoryTargetRef[] {
+  const statuses = includeUncertain ? "'pending', 'failed', 'uncertain', 'sending'" : "'pending', 'failed'";
+  const rows = db
+    .prepare(`SELECT target_kind, target_id FROM category_requests WHERE status IN (${statuses}) AND ${REQUEST_STILL_NEEDED} ORDER BY created_at, target_id`)
+    .all() as Row[];
+  return rows.map((row) => ({ kind: row.target_kind as TargetKind, id: Number(row.target_id) }));
+}
+
+// 충전 질문과 같은 선점 방식. 바꾼 행이 없으면 이미 보냈거나 다른 쪽이 보내는 중이다
+export function claimCategoryRequest(db: DatabaseSync, { kind, id }: CategoryTargetRef, { includeUncertain = false } = {}): boolean {
+  const statuses = includeUncertain ? "'pending', 'failed', 'uncertain', 'sending'" : "'pending', 'failed'";
+  const result = db
+    .prepare(
+      `UPDATE category_requests SET status = 'sending', attempts = attempts + 1
+       WHERE target_kind = ? AND target_id = ? AND status IN (${statuses}) AND ${REQUEST_STILL_NEEDED}`,
+    )
+    .run(kind, id);
+  return Number(result.changes) === 1;
+}
+
+export function finishCategoryRequest(
+  db: DatabaseSync,
+  { kind, id }: CategoryTargetRef,
+  { status, error, messageId }: { status: "sent" | "failed" | "uncertain"; error: string | null; messageId: string | null },
+): void {
+  db.prepare(
+    `UPDATE category_requests SET status = ?, last_error = ?, message_id = COALESCE(?, message_id),
+       sent_at = CASE WHEN ? = 'sent' THEN ? ELSE sent_at END WHERE target_kind = ? AND target_id = ?`,
+  ).run(status, error, messageId, status, new Date().toISOString(), kind, id);
+}
+
+export function getCategoryRequest(db: DatabaseSync, { kind, id }: CategoryTargetRef): { status: CategoryRequestStatus; attempts: number; messageId: string | null } | null {
+  const row = db.prepare("SELECT * FROM category_requests WHERE target_kind = ? AND target_id = ?").get(kind, id) as Row | undefined;
+  if (!row) return null;
+  return { status: row.status as CategoryRequestStatus, attempts: Number(row.attempts), messageId: (row.message_id as string | null) ?? null };
+}
+
+// 메시지에 보여 줄 결제 정보와 사용자가 고른 값. 결제가 아니거나 없으면 null
+export function getCategoryTarget(db: DatabaseSync, { kind, id }: CategoryTargetRef): CategoryTarget | null {
+  const override = db.prepare("SELECT * FROM category_overrides WHERE target_kind = ? AND target_id = ?").get(kind, id) as Row | undefined;
+  const user = {
+    userCategory: (override?.category as Category | null | undefined) ?? null,
+    userScope: (override?.spending_scope as SpendingScope | null | undefined) ?? null,
+  };
+  if (kind === "event") {
+    const row = db
+      .prepare(`SELECT e.*, COALESCE(${KST_DATE("e.approved_at")}, ${KST_DATE("e.ordered_at")}) AS paid_date FROM spending_events e WHERE e.id = ? AND e.event_type = 'PAYMENT'`)
+      .get(id) as Row | undefined;
+    if (!row) return null;
+    const detail = JSON.parse(row.detail as string) as SpendingRecord;
+    return {
+      kind,
+      id,
+      merchant: (row.merchant as string | null) ?? null,
+      items: detail.items.map((item) => item.name),
+      amount: row.amount === null ? null : Number(row.amount),
+      aiAmount: row.llm_amount === null ? null : Number(row.llm_amount),
+      counted: row.counts_toward_total === 1,
+      paidDate: (row.paid_date as string | null) ?? null,
+      ...user,
+    };
+  }
+  const row = db
+    .prepare("SELECT p.* FROM reply_payments p JOIN reply_messages m ON m.message_id = p.reply_message_id WHERE p.id = ? AND m.status = 'recorded'")
+    .get(id) as Row | undefined;
+  if (!row) return null;
+  return {
+    kind,
+    id,
+    merchant: row.merchant as string,
+    items: JSON.parse(row.items as string) as string[],
+    amount: Number(row.amount),
+    aiAmount: Number(row.amount),
+    counted: true,
+    paidDate: (row.paid_date as string | null) ?? null,
+    ...user,
+  };
+}
+
+export type ChoiceResult = { status: "saved" } | { status: "already"; current: string } | { status: "not_found" };
+
+// 버튼 선택 저장. 처음 고른 값만 남는다(이미 값이 있으면 바꾸지 않음). 한 문장 upsert라 동시에 눌러도 한 번만 저장된다
+// 금액·결제일·이벤트 유형·확정 여부·원래 AI 분류는 건드리지 않는다
+export function saveUserChoice(db: DatabaseSync, choice: ParsedButton, userId: string): ChoiceResult {
+  const target = { kind: choice.kind, id: choice.targetId };
+  const [column, by, at, value] =
+    choice.field === "category" ? ["category", "category_by", "category_at", choice.category] : ["spending_scope", "scope_by", "scope_at", choice.scope];
+  return transaction(db, () => {
+    if (!categoryTargetExists(db, target)) return { status: "not_found" };
+    const result = db
+      .prepare(
+        `INSERT INTO category_overrides (target_kind, target_id, ${column}, ${by}, ${at}) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (target_kind, target_id) DO UPDATE SET ${column} = excluded.${column}, ${by} = excluded.${by}, ${at} = excluded.${at}
+         WHERE category_overrides.${column} IS NULL`,
+      )
+      .run(target.kind, target.id, value, userId, new Date().toISOString());
+    if (Number(result.changes) === 1) return { status: "saved" };
+    const row = db.prepare(`SELECT ${column} AS value FROM category_overrides WHERE target_kind = ? AND target_id = ?`).get(target.kind, target.id) as Row;
+    return { status: "already", current: row.value as string };
+  });
+}
+
 export type ReportDeliveryStatus = "sending" | "sent" | "retry" | "failed" | "uncertain";
 
 export interface ReportDelivery {
@@ -540,6 +697,8 @@ function listSpendingReportEvents(db: DatabaseSync, from: string, to: string): R
     .prepare(
       `SELECT * FROM (
          SELECT e.*, q.status AS question_status,
+           -- 사용자가 버튼으로 고른 카테고리(Task 10)가 AI 분류보다 먼저다
+           COALESCE(o.category, e.category) AS effective_category,
            COALESCE(${KST_DATE("e.approved_at")}, ${KST_DATE("e.ordered_at")}) AS paid_date,
            COALESCE(${KST_TIME("e.approved_at")}, ${KST_TIME("e.ordered_at")}) AS paid_time,
            CASE WHEN e.approved_at IS NOT NULL THEN '결제' WHEN e.ordered_at IS NOT NULL THEN '주문' END AS paid_date_basis,
@@ -547,6 +706,7 @@ function listSpendingReportEvents(db: DatabaseSync, from: string, to: string): R
          FROM spending_events e
          JOIN raw_inputs r ON r.id = e.raw_input_id
          LEFT JOIN topup_questions q ON q.topup_event_id = e.id
+         LEFT JOIN category_overrides o ON o.target_kind = 'event' AND o.target_id = e.id
        )
        WHERE paid_date BETWEEN ? AND ? OR (paid_date IS NULL AND received_date BETWEEN ? AND ?)
        ORDER BY paid_date, paid_time, id`,
@@ -562,7 +722,7 @@ function listSpendingReportEvents(db: DatabaseSync, from: string, to: string): R
       items: detail.items.map((item) => item.name),
       amount: row.amount === null ? null : Number(row.amount),
       llmAmount: row.llm_amount === null ? null : Number(row.llm_amount),
-      category: (row.category as string | null) ?? null,
+      category: (row.effective_category as string | null) ?? null,
       countsTowardTotal: row.counts_toward_total === 1,
       paidDate: (row.paid_date as string | null) ?? null,
       paidTime: (row.paid_time as string | null) ?? null,
@@ -579,8 +739,9 @@ function listReplyReportEvents(db: DatabaseSync, from: string, to: string): Repo
   const rows = db
     .prepare(
       `SELECT * FROM (
-         SELECT p.*, date(m.received_at, '+9 hours') AS received_date
+         SELECT p.*, date(m.received_at, '+9 hours') AS received_date, COALESCE(o.category, p.category) AS effective_category
          FROM reply_payments p JOIN reply_messages m ON m.message_id = p.reply_message_id
+         LEFT JOIN category_overrides o ON o.target_kind = 'reply' AND o.target_id = p.id
          WHERE m.status = 'recorded'
        )
        WHERE paid_date BETWEEN ? AND ? OR (paid_date IS NULL AND received_date BETWEEN ? AND ?)`,
@@ -594,7 +755,7 @@ function listReplyReportEvents(db: DatabaseSync, from: string, to: string): Repo
     items: JSON.parse(row.items as string) as string[],
     amount: Number(row.amount),
     llmAmount: Number(row.amount),
-    category: (row.category as string | null) ?? null,
+    category: (row.effective_category as string | null) ?? null,
     // 답장 원문에서 금액·가맹점을 확인한 것만 저장하므로 모두 결제 확정이다
     countsTowardTotal: true,
     paidDate: (row.paid_date as string | null) ?? null,
@@ -670,6 +831,9 @@ export interface SpendingSummary {
   // 답장으로 확인한 결제 (Task 9). 위 확정 소비(메일·문자)와 따로 센다. 결제일 미확인은 리포트 합계에서도 빠진다
   replyPayments: { dated: Bucket; undated: Bucket; duplicateCandidates: number };
   replies: Partial<Record<ReplyStatus, number>>;
+  // 카테고리 선택 버튼 (Task 10). 요청 발송 상태별 건수와 사용자가 고른 분류 건수(메일·문자·답장 결제 전체)
+  categoryRequests: Record<CategoryRequestStatus, number>;
+  userChoices: { category: number; scope: number };
 }
 
 export function summarize(db: DatabaseSync): SpendingSummary {
@@ -678,9 +842,11 @@ export function summarize(db: DatabaseSync): SpendingSummary {
     return { count: Number(row.count), amount: Number(row.amount ?? 0) };
   };
   const confirmedWhere = "event_type = 'PAYMENT' AND counts_toward_total = 1";
+  // 카테고리는 사용자가 버튼으로 고른 값(Task 10)이 AI 분류보다 먼저다. 확정 여부(counts_toward_total)는 분류와 상관없다
+  const withOverride = "FROM spending_events e LEFT JOIN category_overrides o ON o.target_kind = 'event' AND o.target_id = e.id WHERE e.event_type = 'PAYMENT' AND e.counts_toward_total = 1";
   const byCategory: Record<string, Bucket> = {};
   for (const row of db
-    .prepare(`SELECT category, COUNT(*) AS count, SUM(amount) AS amount FROM spending_events WHERE ${confirmedWhere} AND category IS NOT NULL GROUP BY category`)
+    .prepare(`SELECT COALESCE(o.category, e.category) AS category, COUNT(*) AS count, SUM(e.amount) AS amount ${withOverride} AND COALESCE(o.category, e.category) IS NOT NULL GROUP BY 1`)
     .all() as Row[]) {
     byCategory[row.category as string] = { count: Number(row.count), amount: Number(row.amount) };
   }
@@ -708,7 +874,14 @@ export function summarize(db: DatabaseSync): SpendingSummary {
   for (const row of db.prepare("SELECT status, COUNT(*) AS count FROM reply_messages GROUP BY status").all() as Row[]) {
     replies[row.status as ReplyStatus] = Number(row.count);
   }
+  const categoryRequests: Record<CategoryRequestStatus, number> = { pending: 0, sending: 0, sent: 0, failed: 0, uncertain: 0 };
+  for (const row of db.prepare("SELECT status, COUNT(*) AS count FROM category_requests GROUP BY status").all() as Row[]) {
+    categoryRequests[row.status as CategoryRequestStatus] = Number(row.count);
+  }
+  const choices = db.prepare("SELECT COUNT(category) AS category, COUNT(spending_scope) AS scope FROM category_overrides").get() as Row;
   return {
+    categoryRequests,
+    userChoices: { category: Number(choices.category), scope: Number(choices.scope) },
     replyPayments: {
       dated: bucket(`SELECT COUNT(*) AS count, SUM(p.amount) AS amount ${replyWhere} AND p.paid_date IS NOT NULL`),
       undated: bucket(`SELECT COUNT(*) AS count, SUM(p.amount) AS amount ${replyWhere} AND p.paid_date IS NULL`),
@@ -716,7 +889,7 @@ export function summarize(db: DatabaseSync): SpendingSummary {
     },
     replies,
     confirmed: bucket(`SELECT COUNT(*) AS count, SUM(amount) AS amount FROM spending_events WHERE ${confirmedWhere}`),
-    uncategorized: bucket(`SELECT COUNT(*) AS count, SUM(amount) AS amount FROM spending_events WHERE ${confirmedWhere} AND classification = '미분류'`),
+    uncategorized: bucket(`SELECT COUNT(*) AS count, SUM(e.amount) AS amount ${withOverride} AND e.classification = '미분류' AND o.category IS NULL`),
     byCategory,
     unconfirmed: { count: Number(unconfirmed.count), llmAmount: Number(unconfirmed.amount ?? 0) },
     topUps: bucket("SELECT COUNT(*) AS count, SUM(COALESCE(amount, llm_amount)) AS amount FROM spending_events WHERE event_type = 'TOP_UP'"),

@@ -9,6 +9,7 @@ import { deliverDailyReport } from "../dailyReport.ts";
 import { openDatabase } from "../db/database.ts";
 import { expireReportRetries, markInterruptedReportDeliveries } from "../db/repository.ts";
 import { createDiscordMessenger, DISCORD_MAX_LENGTH, discordOptionsFromEnv, hasValidDiscordConfig, type DiscordOptions } from "../discord/client.ts";
+import { buttonsEnabledFromEnv, createDiscordButtonReceiver } from "../discord/interactions.ts";
 import { createDiscordReceiver, replyReceiverConfigFromEnv, type Receiver } from "../discord/receiver.ts";
 import { databasePathFromEnv, duplicateConfigFromEnv, loadEnv } from "../env.ts";
 import { fetchOrderEmails } from "../gmail/client.ts";
@@ -17,6 +18,7 @@ import { syncGmailOrders } from "../gmail/sync.ts";
 import { extractWithOllama, generateText, interpretReplyWithOllama, ollamaOptionsFromEnv } from "../ollama/client.ts";
 import { createProcessor, type Processor } from "../processing.ts";
 import { REPORT_RETRY_CRON, startScheduler, schedulerConfigFromEnv, type Job, type Scheduler } from "../scheduler.ts";
+import { askPendingCategoryRequests, handleCategoryButton } from "../categoryButtons.ts";
 import { askPendingTopUpQuestions } from "../topupQuestions.ts";
 import { handleReply } from "../topupReplies.ts";
 import { createSmsApp } from "./app.ts";
@@ -123,11 +125,12 @@ function startServerScheduler({ db, processor, messenger, ollama }: {
 
 // 충전 질문에 대한 사용자 답장 수신 (Task 9). DISCORD_REPLY_ENABLED=true이고 허용 사용자가 있을 때만 켠다
 // 수신 접속이 실패해도(인텐트 꺼짐 등) 서버, 문자 수집, 리포트·질문 발송은 그대로 돈다
-function startReplyReceiver({ db, messenger, discord, ollama }: {
+function startReplyReceiver({ db, messenger, discord, ollama, askCategories }: {
   db: DatabaseSync;
   messenger: Messenger;
   discord: DiscordOptions;
   ollama: ReturnType<typeof ollamaOptionsFromEnv>;
+  askCategories: boolean;
 }): Receiver | null {
   const config = replyReceiverConfigFromEnv();
   if (!config.enabled) return null;
@@ -141,7 +144,7 @@ function startReplyReceiver({ db, messenger, discord, ollama }: {
     // 답장은 받은 순서대로 한 건씩 처리한다. 종료로 DB가 닫힌 뒤 들어온 것은 처리하지 않는다(원본도 저장 안 됨)
     chain = chain
       .then(async () => {
-        if (db.isOpen) await handleReply(db, message, { access, interpret: (text) => interpretReplyWithOllama(text, ollama), messenger });
+        if (db.isOpen) await handleReply(db, message, { access, interpret: (text) => interpretReplyWithOllama(text, ollama), messenger, askCategories });
       })
       .catch((error: unknown) => console.error(`답장 처리 오류 ${(error as Error).name}`));
   });
@@ -156,6 +159,22 @@ function startReplyReceiver({ db, messenger, discord, ollama }: {
   return receiver;
 }
 
+// 분류 버튼 클릭 수신 (Task 10). DISCORD_BUTTONS_ENABLED=true이고 허용 사용자가 있을 때만 켠다. Ollama는 쓰지 않는다
+// 수신 접속이 실패해도 서버, 문자 수집, 리포트·질문 발송, 답장 수신은 그대로 돈다
+function startButtonReceiver({ db, discord }: { db: DatabaseSync; discord: DiscordOptions }): Receiver {
+  const { allowedUserIds } = replyReceiverConfigFromEnv();
+  const access = { channelId: discord.channelId, allowedUserIds };
+  const receiver = createDiscordButtonReceiver(discord, async (click, respond) => {
+    // 종료로 DB가 닫힌 뒤의 클릭은 처리하지 않는다. 디스코드에는 "상호작용 실패"로 보이고 다시 누르면 된다
+    if (db.isOpen) await handleCategoryButton(db, click, { access, respond });
+  });
+  receiver
+    .start()
+    .then(() => console.log(`디스코드 분류 버튼 수신 켜짐 (허용 사용자 ${allowedUserIds.size}명)`))
+    .catch((error: unknown) => console.log(`디스코드 분류 버튼 수신을 켜지 못했습니다: ${(error as Error).message}. 리포트·질문 발송은 영향 없음`));
+  return receiver;
+}
+
 export async function startSmsServer(): Promise<void> {
   loadEnv();
   const { host, port, token } = readSmsServerConfig();
@@ -167,7 +186,10 @@ export async function startSmsServer(): Promise<void> {
   // 충전 사용처 질문용. 디스코드 설정이 없으면 질문은 failed(config_missing)로 남고 충전 데이터는 그대로 저장된다
   const discord = discordOptionsFromEnv();
   const messenger = createDiscordMessenger(discord);
-  const processor = createProcessor(db, { extract: (source) => extractWithOllama(source, ollama), model: ollama.model, config, messenger });
+  // 누를 사람이 없거나 디스코드 설정이 없으면 버튼을 보내지 않는다. 아무도 처리할 수 없는 버튼은 "상호작용 실패"만 남긴다
+  const askCategories = buttonsEnabledFromEnv() && replyReceiverConfigFromEnv().allowedUserIds.size > 0 && hasValidDiscordConfig(discord);
+  if (buttonsEnabledFromEnv() && !askCategories) console.log("DISCORD_ALLOWED_USER_IDS 또는 디스코드 설정이 없어 분류 버튼을 끕니다. docs/discord-setup.md 9장");
+  const processor = createProcessor(db, { extract: (source) => extractWithOllama(source, ollama), model: ollama.model, config, messenger, askCategories });
   const app = createSmsApp({ token, store: createSqliteSmsStore(db, config), onSaved: (id) => void processor.enqueue(id) });
 
   const server = app.listen(port, host);
@@ -188,16 +210,19 @@ export async function startSmsServer(): Promise<void> {
   void processor
     .enqueueBacklog()
     .then(() => askPendingTopUpQuestions(db, messenger))
-    .catch((error: unknown) => console.error(`충전 질문 오류 ${(error as Error).name}`));
+    // 못 보낸 분류 요청만 다시 보낸다. 기능 이전에 저장된 미분류 결제는 pnpm classify:ask --all로만 묻는다(한꺼번에 쏟아지지 않게)
+    .then(() => (askCategories ? askPendingCategoryRequests(db, messenger) : undefined))
+    .catch((error: unknown) => console.error(`충전 질문·분류 요청 오류 ${(error as Error).name}`));
 
   // 포트를 잡은 뒤에 켠다. 서버가 이미 떠 있으면 위 listen에서 실패하므로 스케줄러가 두 벌 돌지 않는다
   const scheduler = startServerScheduler({ db, processor, messenger, ollama });
-  const receiver = startReplyReceiver({ db, messenger, discord, ollama });
+  const receiver = startReplyReceiver({ db, messenger, discord, ollama, askCategories });
+  const buttons = askCategories ? startButtonReceiver({ db, discord }) : null;
 
   process.once("SIGINT", () => {
     void scheduler?.stop();
     server.close();
-    void Promise.all([receiver?.close(), messenger.close()]).finally(() => {
+    void Promise.all([receiver?.close(), buttons?.close(), messenger.close()]).finally(() => {
       db.close();
       console.log("\n서버를 종료했습니다.");
     });

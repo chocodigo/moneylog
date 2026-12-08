@@ -38,7 +38,7 @@
 ### 3.2 저장 (P0)
 
 - SQLite (Node 내장 `node:sqlite`, 라이브러리 추가 없음). 위치는 `DATABASE_PATH`, 기본 `data/private/moneylog.db` (Git 제외, 파일 권한 600). WAL 모드, `synchronous=FULL`.
-- 테이블: `raw_inputs`(원본), `spending_events`(추출·검증 결과, 원본당 1개), `duplicate_candidates`(메일·문자 중복 후보), `topup_payment_links`(충전↔결제 다대다), `topup_questions`(충전 사용처 질문 발송 상태, 충전당 1개), `report_deliveries`(정기 리포트 발송·재시도 기록, 날짜당 1개), `manual_report_sends`(수동 리포트 발송 이력), Task 9의 `topup_messages`(봇 메시지 번호 → 충전), `reply_messages`(사용자 답장 원본, 메시지당 1개), `reply_payments`(답장으로 확인한 결제), `topup_reply_links`(충전↔답장 결제 다대다).
+- 테이블: `raw_inputs`(원본), `spending_events`(추출·검증 결과, 원본당 1개), `duplicate_candidates`(메일·문자 중복 후보), `topup_payment_links`(충전↔결제 다대다), `topup_questions`(충전 사용처 질문 발송 상태, 충전당 1개), `report_deliveries`(정기 리포트 발송·재시도 기록, 날짜당 1개), `manual_report_sends`(수동 리포트 발송 이력), Task 9의 `topup_messages`(봇 메시지 번호 → 충전), `reply_messages`(사용자 답장 원본, 메시지당 1개), `reply_payments`(답장으로 확인한 결제), `topup_reply_links`(충전↔답장 결제 다대다), Task 10의 `category_requests`(분류 버튼 요청 발송 상태, 결제당 1개), `category_overrides`(사용자가 고른 카테고리·지출 구분).
 - 답장 결제는 기존 `raw_inputs`·`spending_events`의 출처 제약(email·sms)을 바꾸지 않으려고 별도 테이블에 둔다 (2026-12-08 사용자 결정: 실사용 중인 실제 DB의 테이블 재생성·마이그레이션 금지). 조회(리포트, `db:summary`)에서 합친다. 통합 마이그레이션은 P2.
 - 원본 상태: `pending` → `processing` → `processed`, AI 실패는 `failed`(시도 횟수·오류 종류 기록), 같은 입력은 `duplicate`. 서버 시작 시 `pending`·`processing`·`failed`(시도 3회 미만)를 이어서 처리하고, 그 이상은 `pnpm db:process`로 수동 재처리한다.
 - AI 응답 오류(타임아웃, 연결 실패, 형식 오류)는 판별 불가 이벤트로 저장하지 않는다. 원본만 `failed`로 남긴다. 재처리하면 이벤트를 덮어쓰고 중복 후보를 다시 계산한다.
@@ -76,6 +76,17 @@
 - 결제 확정 조건: `PAYMENT`, `REFUND`, `TRANSFER`는 금액 검증(6장)만 통과하면 확정이다. 카테고리는 조건이 아니다. `TOP_UP`, `UNKNOWN`은 사용자 확인 전까지 항상 미확인이다.
 - **미분류 결제도 결제 확정이면 확정 소비 합계에 넣는다.** 미분류는 확정 소비 안에서 따로 집계하고, 사용자에게 분류를 묻는 대상이다 (질문은 Task 9·10).
 - 금액 검증 실패, 충전, 판별 불가, 중복 의심의 처리는 바뀌지 않는다.
+
+**사용자 분류 (P1, Task 10, 2026-12-08 구현):**
+
+- 대상: `PAYMENT`인데 카테고리가 없는(미분류) 메일·문자 결제와 답장 결제. 금액 미확인 결제도 묻는다. 충전·송금·환불·`UNKNOWN`은 묻지 않는다.
+- 디스코드 버튼으로 카테고리(5.1 목록 그대로)와 지출 구분(공동생활비·개인용돈)을 따로 고른다. 버튼 처리에 AI를 쓰지 않는다.
+- 사용자 값은 `category_overrides`에 따로 두고 AI 결과(`spending_events.category`, `reply_payments.category`)는 바꾸지 않는다. `spending_events`는 재처리 때 덮어써서 거기에 쓰면 사용자 값이 사라진다. 조회(리포트, `db:summary`)는 사용자 값 → AI 값 순이다.
+- 분류는 결제 확정과 별개다(위 원칙). 고른다고 금액 미확인 결제가 합계에 들어가지 않고, 금액·결제일·이벤트 유형도 바뀌지 않는다.
+- 처음 고른 값만 저장한다. 바꾸는 UI는 없다(범위 밖).
+- 요청은 결제당 한 번(충전 질문과 같은 선점·실패 상태 규칙, 8장). 저장 직후에 보내고, 서버 시작 때는 못 보낸 것만 다시 보낸다. 기능 이전에 저장된 미분류 결제는 수동 명령(`pnpm classify:ask --all`)으로만 묻는다.
+- 허용 사용자(`DISCORD_ALLOWED_USER_IDS`)·설정 채널 밖의 클릭은 본인에게만 거절 안내를 보내고 아무것도 바꾸지 않는다.
+- 지출 구분은 저장만 한다. 리포트에서 공동생활비·개인용돈으로 나눠 보여 주는 것은 아직 없다(부부 사용자 구분과 함께 P2).
 
 ## 6. 금액 검증 (P0)
 
@@ -230,7 +241,8 @@ LLM이 추출한 금액은 신뢰하지 않는다.
 
 - MVP: Discord. 핵심 로직은 메신저를 모른다. 보내는 쪽은 공통 인터페이스 `Messenger`(`src/core/messenger.ts`, `send`·`close`, 실패는 throw 대신 오류 종류로 반환, 성공하면 메시지 번호)만 쓴다. 받는 쪽은 메신저 메시지를 공통 모양 `IncomingMessage`로 바꿔 넘긴다.
 - Discord 봇은 채널 보기·메시지 보내기 권한만 쓴다. 보내는 연결은 `Guilds` 인텐트 하나다. 답장을 받는 연결(Task 9, `DISCORD_REPLY_ENABLED=true`일 때만)은 따로 접속하며 `Guilds`·`GuildMessages`와 특권 인텐트 **Message Content**를 쓴다 (2026-12-08 사용자 결정). 포털에서 Message Content가 꺼져 있으면 답장 수신만 꺼지고 발송은 영향받지 않는다. 토큰과 디스코드 원래 오류(보낸 본문이 들어 있음)는 로그에 남기지 않는다. 전송 요청은 자동 재시도하지 않는다(중복 발송 방지). 설정은 `docs/discord-setup.md`.
-- 최종 목표: 카카오톡 (제휴 승인 후, P2). 카테고리 선택 버튼은 P1이다.
+- 버튼 (Task 10): 공통 인터페이스에 선택 기능 `sendWithButtons`(버튼 이름과 `customId` 문자열만)와 클릭 공통 모양 `ButtonClick`을 둔다. 디스코드 클릭(Interaction)은 `Guilds` 인텐트 하나로 따로 접속해 받는다(`DISCORD_BUTTONS_ENABLED=true`일 때만). 특권 인텐트와 추가 봇 권한은 필요 없다. 3초 응답 제한 때문에 저장 전에 `deferUpdate`로 먼저 응답한다. 처리에 필요한 상태는 `customId`와 DB에만 있어 서버를 다시 켜도 이전 버튼이 동작한다. 서버가 꺼져 있을 때의 클릭은 디스코드가 쌓아 두지 않는다.
+- 최종 목표: 카카오톡 (제휴 승인 후, P2).
 
 ## 11. MVP 제약사항
 

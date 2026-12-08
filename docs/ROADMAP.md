@@ -208,9 +208,18 @@
 
 ### Task 10. 분류 버튼 (P1)
 
-- [ ] 카테고리 선택 버튼 표시
-- [ ] 버튼 클릭 이벤트 처리
-- [ ] 분류 결과 DB 업데이트
+- [x] 카테고리 선택 버튼 표시 — `askCategory`, `sendWithButtons`, 카테고리 2줄 + 지출 구분 1줄. 임시 DB의 가상 결제로 실제 테스트 채널에 발송, 사용자가 보고 클릭 (2026-12-08)
+- [x] 버튼 클릭 이벤트 처리 — `discord/interactions.ts` `interactionCreate`, `Guilds` 인텐트만, `deferUpdate` → 저장 → `editReply`. 실제 디스코드: 허용 목록이 비었을 때 클릭 `rejected`, ID 등록 후 카테고리·지출 구분 클릭 모두 `saved`, 메시지 고치기 오류 없음 (2026-12-08)
+- [x] 분류 결과 DB 업데이트 (`category_overrides`, 처음 값만 저장, AI 원래 값·금액·결제일·유형·확정 여부 그대로, 재처리 후에도 유지)
+- [x] 지출 구분(공동생활비·개인용돈) 선택 저장 — 카테고리와 같은 테이블·같은 처리. 리포트 집계에는 아직 안 씀(P2)
+- [x] 메일·문자 결제와 답장 결제 모두 지원 (`target_kind` event/reply)
+- [x] 허용 사용자·채널 검증, 버튼 값·결제 번호·요청 메시지 번호 검증
+- [x] 같은 결제에 요청 한 번 (재처리·재시작·동시 실행), 반복·동시 클릭 시 처음 값만 저장
+- [x] 서버 재시작 후 이전 버튼 처리 (customId + DB만 사용, 메모리 상태 없음) — 단위 테스트(DB 다시 열기), 실제 디스코드에서 메시지를 보낸 프로세스가 끝난 뒤 새 프로세스(수신 연결 두 번 새로 띄움)가 클릭을 처리
+- [x] 고른 분류를 리포트·`db:summary`에 반영, 금액 미확인 결제는 분류해도 합계 제외
+- [ ] 중복 결제 확인 버튼 — 이번 범위에서 안 함. 확인 결과를 재처리에도 남는 별도 테이블에 둬야 하고(Task 8 주의 참고) 리포트 조정 규칙(9.1 사용자 확인)까지 바꿔야 해서 안전하게 끝낼 시간이 없었다
+- [ ] 분류 요청이 많을 수 있음: 상품명 없는 카드 승인 문자는 거의 늘 미분류라, 같은 결제의 메일(분류됨)이 나중에 와도 문자 쪽 요청이 이미 나가 있다. 대안: 높음 중복 후보가 있는 문자는 묻지 않거나, 요청을 몇 분 늦춰 보냄
+- [ ] 전달 여부를 모르는(`uncertain`) 요청은 메시지 번호가 없어, 실제로 나간 메시지의 버튼을 누르면 메시지 번호 확인 없이 처리된다(결제 번호·값 검증은 그대로)
 
 ### 월요일 종료 목표
 
@@ -600,3 +609,14 @@ Webhook을 이용한 단방향 메시지 전송으로 소비 리포트 기능을
   - 다음 실제 `pnpm start` 때 실제 DB에 테이블이 추가된다: 지금 실제 DB는 테이블 4개뿐이라 Task 7·8·11의 3개와 이번 4개, 모두 7개가 `CREATE TABLE IF NOT EXISTS`로 새로 생긴다. 기존 테이블은 바뀌지 않는다
   - 못 한 것: 실제 디스코드 답장 처리(인텐트 꺼짐). 남은 문제는 Task 9 미완료 항목
 - 다음 작업: 사용자가 Message Content Intent를 켜고 임시 DB로 실제 답장 확인 → Task 9 남은 두 항목 체크 → Task 12 (통합 테스트) 또는 Task 10 (분류 버튼)
+- Task 10 진행 (라이브러리 추가 없음, discord.js의 `ButtonBuilder`·`ActionRowBuilder` 사용)
+  - 새 테이블 2개(`CREATE TABLE IF NOT EXISTS`, 기존 테이블 정의 그대로): `category_requests`(결제당 한 행, 발송 상태·메시지 번호), `category_overrides`(사용자 값, 누가·언제). `spending_events`에 쓰지 않은 이유: 재처리 때 덮어씀, AI 값과 사용자 값 구분
+  - `src/core/classification.ts`: customId(`ml:c:e:123:food`, 고정 영문 코드) 만들기·검사, 허용 사용자 확인, 메시지·버튼 줄 만들기(DB 상태로 매번 다시 그림), 안내 문구. `src/core/messenger.ts`: `MessageButton`, `ButtonClick`, `ButtonResponder`, 선택 기능 `sendWithButtons`
+  - `src/integrations/categoryButtons.ts`: `askCategory`·`askPendingCategoryRequests`(충전 질문과 같은 선점 방식), `handleCategoryButton`(거절 → defer → 저장 → 메시지 고침). `discord/interactions.ts`: 버튼 전용 연결(`Guilds`만). `discord/client.ts`: `sendWithButtons`
+  - 연결: 분석기(`askCategories`)·답장 처리 저장 직후 요청(허용 사용자와 디스코드 설정이 있을 때만. 아무도 못 누르는 버튼은 안 보냄), 서버 시작 때 못 보낸 요청만, `pnpm classify:ask [--all]`, `db:summary`에 요청·선택 건수. 리포트·요약 조회는 `COALESCE(사용자 값, AI 값)`
+  - `pnpm test` 114/114 (신규 13: customId 왕복·거절, 요청 1회·충전 제외·재처리 후 재발송 없음, 식비 → 공동생활비 클릭과 버튼 제거·원래 값 유지, 리포트·요약 반영과 재처리 후 유지, 답장 결제 분류, 반복·동시 클릭, 다른 사용자·채널, 잘못된 번호·버튼·다른 메시지, 저장 실패 후 다시 누르기, DB 다시 열고 클릭, 미확인 결제 합계 제외, 발송 실패 상태, 기능 꺼짐). 저장 조건(`WHERE 값 IS NULL`)을 일부러 빼면 반복·동시 클릭 테스트만 실패하는 것 확인. `pnpm typecheck` 통과
+  - 실제 DB 사본(scratchpad, 출력은 건수만): 새 테이블 생성, 확정 소비 18건 그대로, `--all`로 물을 미분류 결제 1건. 실제 DB md5 전후 동일
+  - 버튼 없는 일반 발송(리포트·충전 질문)은 요청 모양을 이전 그대로 둠(`components`를 붙이지 않음)
+  - 실제 디스코드 (scratchpad 임시 DB, 가상 결제 1건, 실제 봇 토큰): 버튼 메시지 `sent`. 보낸 프로세스를 끝낸 뒤 새 프로세스로 버튼 수신 대기(재시작 상황). `.env`에 `DISCORD_ALLOWED_USER_IDS`가 없어 실제 클릭은 거절 경로만 확인 가능
+- Task 10 실제 클릭 확인 (같은 임시 DB, 보낸 프로세스와 다른 새 수신 프로세스, 출력은 상태만): 허용 목록이 비었을 때 클릭 → `rejected`(DB 변화 없음). 사용자가 `DISCORD_ALLOWED_USER_IDS` 등록 후 카테고리 → `saved`, 지출 구분 `공동생활비` → `saved`. DB: `category_overrides`에 카테고리 `여가`·`공동생활비`·누른 사람 기록, 이벤트의 AI 분류(null·미분류)·금액 12,000원·결제일·PAYMENT·확정 그대로, 요청 `sent` 1회. 리포트 `여가 12,000원(1건)`, 미분류 0, 잠정 합계 12,000원. 사용자는 식비를 누를 계획이었으나 저장값은 여가(버튼 이름과 customId는 같은 객체에서 만들고 전 카테고리 왕복 테스트 통과라 여가 버튼이 눌린 것으로 판단, 사용자 화면 확인 필요). 임시 DB·스크립트 삭제, 실제 DB는 쓰지 않음
+- 다음 작업: Task 12 (통합 테스트). 실사용에서 켜려면 `.env`에 `DISCORD_BUTTONS_ENABLED=true` 후 `pnpm start`, 기존 미분류 1건은 `pnpm classify:ask --all`

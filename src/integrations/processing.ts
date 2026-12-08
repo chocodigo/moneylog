@@ -3,6 +3,7 @@ import type { DuplicateConfig } from "../core/duplicates.ts";
 import type { Messenger } from "../core/messenger.ts";
 import { finalizeExtraction, type ExtractionOutcome, type SpendingSource } from "../core/spending.ts";
 import { getRawInput, listProcessable, markFailed, markProcessing, saveProcessed, sourceFromRaw } from "./db/repository.ts";
+import { askCategory } from "./categoryButtons.ts";
 import { askTopUpQuestion } from "./topupQuestions.ts";
 
 export type Extractor = (source: SpendingSource) => Promise<ExtractionOutcome>;
@@ -17,6 +18,8 @@ export interface ProcessorOptions {
   log?: (line: string) => void;
   // 있으면 충전(TOP_UP)을 저장한 직후 사용처 질문을 보낸다 (PRD 8장). 없으면 질문은 pending으로 남는다
   messenger?: Messenger;
+  // true면 AI가 분류하지 못한 결제를 저장한 직후 카테고리 선택 버튼을 보낸다 (Task 10, DISCORD_BUTTONS_ENABLED)
+  askCategories?: boolean;
 }
 
 export interface Processor {
@@ -27,7 +30,7 @@ export interface Processor {
 
 // 원본 저장과 AI 분석을 떼어 놓는다. 저장은 요청 안에서 끝내고, 분석은 한 건씩 순서대로 한다 (Ollama 한 건 약 5초)
 // AI가 실패해도 원본은 failed로 남아 재처리할 수 있고, 판별 불가(UNKNOWN)로 확정 저장하지 않는다
-export function createProcessor(db: DatabaseSync, { extract, model, config, maxAttempts = 3, log = console.log, messenger }: ProcessorOptions): Processor {
+export function createProcessor(db: DatabaseSync, { extract, model, config, maxAttempts = 3, log = console.log, messenger, askCategories = false }: ProcessorOptions): Processor {
   let chain: Promise<void> = Promise.resolve();
 
   async function processOne(id: string): Promise<void> {
@@ -57,6 +60,14 @@ export function createProcessor(db: DatabaseSync, { extract, model, config, maxA
         await askTopUpQuestion(db, messenger, eventId, { log });
       } catch (error) {
         log(`충전 질문 #${eventId} 오류 ${(error as Error).name}`);
+      }
+    }
+    if (askCategories && messenger && record.eventType === "PAYMENT" && (record.category === null || record.classification === "미분류")) {
+      // 충전 질문과 같은 이유로 여기서 막는다. 요청을 못 보내도 결제는 미분류로 합계에 들어가 있다
+      try {
+        await askCategory(db, messenger, { kind: "event", id: eventId }, { log });
+      } catch (error) {
+        log(`분류 요청 #${eventId} 오류 ${(error as Error).name}`);
       }
     }
   }

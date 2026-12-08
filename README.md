@@ -25,6 +25,8 @@
 
 - **충전 질문 답장 처리(Task 9) 구현, 실제 디스코드 답장 확인 전.** 충전 질문 메시지에 디스코드 답장(Reply)으로 "배민 23,000원, 다이소 5천원"처럼 쓰면 Ollama가 사용처·금액·품목·카테고리를 뽑고, 코드가 답장 원문에 그 금액·가맹점이 있는지 확인한 뒤 결제로 저장하고 충전과 연결한다. 불명확하면 저장하지 않고 다시 묻는다. "충전만 했어", "나중에 알려줄게"도 처리한다. 기본 꺼짐(`DISCORD_REPLY_ENABLED`), 켜려면 Developer Portal에서 Message Content 인텐트가 필요하다. 아래 "충전 질문 답장" 참고.
 
+- **카테고리 선택 버튼(Task 10) 구현, 실제 디스코드에서 발송·클릭 저장·재시작 후 클릭 확인 (임시 DB).** AI가 카테고리를 정하지 못한 결제(메일·문자·답장 결제)에 디스코드 버튼 메시지를 한 번 보내고, 사용자가 카테고리(PRD 5.1)와 지출 구분(공동생활비·개인용돈)을 누르면 DB에 저장한다. 다음 리포트부터 고른 카테고리로 집계된다. 기본 꺼짐(`DISCORD_BUTTONS_ENABLED`). 아래 "카테고리 선택 버튼" 참고.
+
 - **자동 실행(Task 11) 구현.** `SCHEDULER_ENABLED=true`로 `pnpm start`를 켜 두면, 서버가 5분마다 Gmail 새 주문 메일을 저장·분석하고 매일 22:00(KST)에 일간 리포트를 보낸다. 같은 날짜 리포트는 한 번만 자동 발송하며 기록은 DB에 남아 재시작해도 유지된다. 실제 서버를 임시 DB·짧은 주기로 돌려 확인했고, 실제 채널로의 22시 자동 발송은 아직 확인 전이다. 아래 "자동 실행" 참고.
 
 진행 상황의 기준은 `docs/ROADMAP.md`다.
@@ -33,7 +35,7 @@
 
 - **최종 목표: 카카오톡.** KakaoTalk Bot API 제휴 승인 후 연동한다.
 - **Discord: 중간 공유(MVP)용 메신저.** 승인 전에도 메시지와 버튼 상호작용을 검증할 수 있어 먼저 사용한다. 카카오톡 연동은 중간 공유 이후(Phase 4)다.
-- 메신저는 교체 가능해야 하므로 핵심 로직은 특정 메신저를 모른다. 보내는 쪽은 `src/core/messenger.ts`의 `Messenger`(`send`, `close`)만 쓰고, 받는 쪽은 메신저 메시지를 공통 모양 `IncomingMessage`로 바꿔 넘긴다. 디스코드 구현은 `src/integrations/discord/`(`client.ts` 보내기, `receiver.ts` 받기)에 있다. 카카오톡은 같은 모양의 구현을 `src/integrations/kakao/`에 만들고 생성하는 곳만 바꾼다.
+- 메신저는 교체 가능해야 하므로 핵심 로직은 특정 메신저를 모른다. 보내는 쪽은 `src/core/messenger.ts`의 `Messenger`(`send`, `close`, 버튼이 있는 메신저만 `sendWithButtons`)만 쓰고, 받는 쪽은 메신저 메시지를 공통 모양 `IncomingMessage`로, 버튼 클릭을 `ButtonClick`으로 바꿔 넘긴다. 디스코드 구현은 `src/integrations/discord/`(`client.ts` 보내기, `receiver.ts` 답장 받기, `interactions.ts` 버튼 클릭 받기)에 있다. 카카오톡은 같은 모양의 구현을 `src/integrations/kakao/`에 만들고 생성하는 곳만 바꾼다.
 
 ## 통합 계획
 
@@ -74,7 +76,7 @@ tests/fixtures/    익명화한 실제 메일·문자 샘플과 정답 (expected
 
 ## 데이터 저장 구조
 
-SQLite 파일 하나(`DATABASE_PATH`, 기본 `data/private/moneylog.db`, 권한 600)에 테이블 11개를 둔다. 상세는 `docs/PRD.md` 3.2, 7장.
+SQLite 파일 하나(`DATABASE_PATH`, 기본 `data/private/moneylog.db`, 권한 600)에 테이블 13개를 둔다. 상세는 `docs/PRD.md` 3.2, 7장.
 
 | 테이블 | 내용 |
 |---|---|
@@ -89,6 +91,8 @@ SQLite 파일 하나(`DATABASE_PATH`, 기본 `data/private/moneylog.db`, 권한 
 | `reply_messages` | 사용자 답장 원본과 처리 상태 (메시지 번호당 한 행, 중복 처리 방지) |
 | `reply_payments` | 답장으로 확인한 실제 결제 (PAYMENT, 사용자가 말한 결제일, 없으면 결제일 미확인) |
 | `topup_reply_links` | 충전↔답장 결제 다대다 연결 |
+| `category_requests` | 카테고리 선택 버튼 요청 발송 상태와 보낸 메시지 번호 (결제당 한 행, Task 10) |
+| `category_overrides` | 사용자가 버튼으로 고른 카테고리·지출 구분, 누가·언제 (AI 분류와 따로 보관, Task 10) |
 
 답장 결제는 기존 `raw_inputs`·`spending_events`(출처가 메일·문자로 고정)를 바꾸지 않으려고 별도 테이블에 둔다. 리포트와 `pnpm db:summary`는 조회할 때 두 쪽을 같은 모양으로 합쳐 같은 정책(확정 결제만, 결제일 기준, 중복 조정)을 적용한다. 하나로 합치는 마이그레이션은 ROADMAP P2.
 
@@ -122,7 +126,7 @@ Gmail 인증이 지연되면 익명화한 샘플 이메일로 AI 분석을 먼�
 pnpm install
 pnpm start       # 문자 수신 서버 실행 (0.0.0.0:3000, 아이폰 단축어용 주소 출력). 남은 분석 대기·실패 원본을 이어서 처리. SCHEDULER_ENABLED=true면 자동 실행도
 pnpm typecheck   # 타입 검사
-pnpm test        # 단위 테스트 (메일 파싱, 문자 API, 금액·시각 규칙, 저장·중복 방지, 리포트, 스케줄러, 답장 처리)
+pnpm test        # 단위 테스트 (메일 파싱, 문자 API, 금액·시각 규칙, 저장·중복 방지, 리포트, 스케줄러, 답장 처리, 분류 버튼)
 pnpm gmail:auth  # Gmail OAuth 인증·재인증 (브라우저 필요)
 pnpm gmail:check # 실제 Gmail에서 주문 메일 조회 확인 (저장 안 함)
 pnpm gmail:sync  # 최근 14일 주문 메일을 DB에 저장하고 분석 (이미 저장한 메일은 건너뜀, --days N)
@@ -132,6 +136,7 @@ pnpm ai:eval     # 익명화 샘플로 실제 Ollama 추출 정확도 측정
 pnpm sms:token   # 문자 API 토큰 생성 → .env 저장 → 클립보드 복사 (--rotate: 새로 발급)
 pnpm discord:send ["문구"]  # 디스코드 채널로 테스트 메시지 전송 (문구 생략 시 연결 확인 문구)
 pnpm topup:ask [--resend-uncertain]  # 못 보낸 충전 사용처 질문 발송 (옵션: 전달 여부를 모르는 질문도 다시 보냄, 중복 가능)
+pnpm classify:ask [--all] [--resend-uncertain]  # 못 보낸 카테고리 선택 버튼 발송. --all: 기능 이전에 저장된 미분류 결제에도 보냄
 pnpm report [--date YYYY-MM-DD] [--dry-run] [--no-ai]  # 일간 리포트 발송 (기본 KST 오늘). --dry-run: 보내지 않고 화면 출력, --no-ai: 요약 없이
 ```
 
@@ -212,6 +217,38 @@ DISCORD_ALLOWED_USER_IDS=123456789012345678   # 답장을 처리할 내 디스�
 
 **지키는 것:** 충전 금액에서 소비를 빼 잔액을 계산하지 않는다. 한 번 답했다고 그 충전의 사용처가 다 확인됐다고 보지 않는다(충전은 계속 미확인, 추가 답장 가능). 결제일을 말하지 않으면 답장 시각이나 충전일로 채우지 않고 결제일 미확인(합계 제외)으로 둔다. 결제일이 있는 답장 결제는 같은 날짜·가맹점·금액의 메일·문자 결제와 "낮음, 날짜만 같음" 중복 후보로 표시되고 자동으로 빼지 않는다(PRD 7.2).
 
+### 카테고리 선택 버튼 (Task 10)
+
+`.env`에 다음을 넣고 `pnpm start`를 켜 두면, AI가 카테고리를 정하지 못한 결제에 버튼 메시지를 보내고 클릭을 받는다. 기본은 꺼짐이다. Message Content 인텐트는 필요 없다.
+
+```bash
+DISCORD_BUTTONS_ENABLED=true
+DISCORD_ALLOWED_USER_IDS=123456789012345678   # 버튼을 누를 수 있는 내 디스코드 사용자 ID (답장 처리와 같은 값)
+```
+
+**언제 보내나:** 메일·문자 결제를 분석해 저장한 직후(`createProcessor`, `askCategories`), 답장 결제를 저장한 직후(`handleReply`) 카테고리가 없으면 보낸다. 서버를 켤 때는 못 보낸 요청(`pending`·`failed`)만 다시 보낸다. 기능을 켜기 전에 저장된 미분류 결제는 한꺼번에 쏟아지지 않게 `pnpm classify:ask --all`로만 묻는다(실제 DB 사본 기준 1건).
+
+**버튼:** 카테고리 10개(5개씩 2줄) + 지출 구분 2개(1줄). 고른 줄의 버튼은 메시지에서 사라지고, 둘 다 고르면 "분류 완료"와 함께 버튼이 모두 없어진다. 처음 고른 값만 저장되고 바꾸지 않는다(분류 수정 UI는 범위 밖).
+
+**지키는 것:** 버튼 처리에는 Ollama를 부르지 않는다. 금액·결제일·이벤트 유형·결제 확정 여부는 건드리지 않는다. 금액 미확인 결제도 분류할 수 있지만 **분류만으로 합계에 들어가지 않는다**(메시지에도 그렇게 적힌다). AI 분류 원래 값(`spending_events.category`, `reply_payments.category`)은 그대로 두고 사용자 값은 `category_overrides`에만 쓴다. 리포트·`db:summary`는 사용자 값을 먼저 쓴다. 지출 구분은 저장만 하고 리포트 집계에는 아직 쓰지 않는다.
+
+**흐름** (`src/integrations/categoryButtons.ts`):
+
+1. `askCategory`: 요청 행을 만들고(`ensureCategoryRequest`, 결제당 한 행) `sending`으로 선점(`claimCategoryRequest`)한 쪽만 `buildCategoryMessage`(`core/classification.ts`)로 만든 메시지를 `Messenger.sendWithButtons`로 보낸다. 디스코드가 준 메시지 번호를 저장한다(`finishCategoryRequest`). 실패 상태 규칙은 충전 질문과 같다(확실히 안 나감 → `failed` 재발송, 모름 → `uncertain` 자동 재발송 없음).
+2. `createDiscordButtonReceiver`(`discord/interactions.ts`): `Guilds` 인텐트 하나로 따로 접속해 `interactionCreate` 이벤트를 받고, `ml:`로 시작하는 버튼만 `toButtonClick`으로 공통 모양으로 바꿔 넘긴다.
+3. `handleCategoryButton`: 허용 사용자·채널(`isAllowedClick`) → 버튼 값(`parseButtonId`) → 요청 메시지 번호와 같은지 확인. 하나라도 틀리면 누른 사람에게만 보이는 안내(`reject`)를 보내고 끝낸다.
+4. `defer()`(디스코드 `deferUpdate`): 디스코드는 3초 안에 응답해야 해서 저장 전에 "받았다"고 먼저 알린다.
+5. `saveUserChoice`: 대상이 실제 결제인지 확인하고, 아직 값이 없을 때만 저장한다(한 문장 upsert). 실패하면 버튼을 그대로 두고 "저장하지 못했어요"만 알린다.
+6. 저장이 끝난 뒤 DB 상태로 메시지를 다시 그려(`buildCategoryMessage`) 원래 메시지를 고친다(`update`, 디스코드 `editReply`).
+
+**배울 점 (실제 코드 기준):**
+
+- **메시지 이벤트 vs Interaction 이벤트.** 답장 처리(`receiver.ts`)는 `messageCreate`를 받는다. 채널에 올라온 모든 메시지가 오고, 봇이 본문을 읽으려면 특권 인텐트 Message Content가 필요하며, 봇이 "답"할 의무가 없다. 버튼 처리(`interactions.ts`)는 `interactionCreate`를 받는다. 사용자가 **봇이 만든** 버튼을 눌렀을 때만 오고, 누가·어느 메시지의·어떤 버튼(`customId`)인지가 들어 있다. 특권 인텐트가 필요 없지만 **3초 안에 응답**하지 않으면 사용자 화면에 "상호작용 실패"가 뜬다. 그래서 `toButtonResponder`가 `reply`(거절)·`deferUpdate`·`editReply`·`followUp`을 나눠 쓴다.
+- **디스코드 버튼 vs React onClick.** React의 `onClick`은 같은 브라우저 메모리 안의 함수 참조다. 버튼과 처리 함수가 함께 살아 있고, 페이지를 새로 고치면 사라진다. 디스코드 버튼은 디스코드 서버에 저장된 **데이터**(`customId`라는 문자열)일 뿐이고, 누르면 디스코드가 그 문자열을 봇에 이벤트로 보낸다. 버튼과 처리 코드 사이에 함수 참조가 없어서, 클로저에 대상 정보를 담아 둘 수 없고 문자열에 담아야 한다.
+- **customId의 역할.** 눌린 버튼이 "어느 결제에 무엇을" 뜻하는지를 혼자 다 담는다. `ml:c:e:123:food` = MoneyLog / 카테고리 / 메일·문자 결제 / 이벤트 123 / 식비 (`categoryButtonId`, `scopeButtonId`). 한글 대신 고정 영문 코드라 카테고리 순서가 바뀌거나 추가돼도 이미 보낸 버튼의 뜻이 바뀌지 않는다. 사용자가 보낼 수 없는 값이지만(봇만 버튼을 만든다) 그래도 믿지 않고 `parseButtonId`가 모양·코드·번호를 검사하고, `saveUserChoice`가 대상이 실제 결제인지 다시 본다.
+- **서버 재시작 후에도 버튼이 동작하는 원리.** 처리에 필요한 것이 메모리에 없다. 디스코드 메시지의 버튼은 서버가 꺼져도 남아 있고, 누르면 `customId`가 오고, 나머지 상태(이미 골랐는지, 요청 메시지 번호)는 SQLite에 있다. discord.js의 `createMessageComponentCollector`(메모리에서 기다리는 방식)를 쓰지 않은 이유다. 단, 서버가 꺼져 있는 동안 누른 클릭은 디스코드가 쌓아 두지 않아 "상호작용 실패"로 끝난다. 서버를 켠 뒤 다시 누르면 된다.
+- **중복 이벤트 처리 방지.** 세 겹이다. (1) 요청: `category_requests`가 결제당 한 행이고 `sending` 선점이 한 문장 UPDATE라 재처리·재시작·동시 실행에도 한 번만 보낸다. (2) 클릭: `saveUserChoice`의 `INSERT ... ON CONFLICT DO UPDATE ... WHERE 값 IS NULL` 한 문장이라 같은 버튼을 두 번 누르거나 두 사람이 동시에 눌러도 처음 하나만 바뀌고 나머지는 "이미 저장됨" 안내만 받는다(Node는 한 스레드이고 `node:sqlite`는 동기라 문장끼리 끼어들지 않는다). (3) 화면: 저장 뒤 고른 줄의 버튼을 메시지에서 없앤다. 같은 클릭 이벤트가 다시 와도 (2)에서 바뀌는 것이 없다.
+
 ### 일간 리포트 흐름
 
 1. **SQL** (`listReportEvents`): 저장된 시각 형식이 섞여 있어(`+09:00`, `Z`, 날짜만) `date(x, '+9 hours')`로 KST 결제일을 만든 뒤 이번 달 1일~리포트 날짜를 조회한다. 결제일은 승인 시각이고, 없으면 주문일로 **잠정** 집계한다(리포트에 "주문일 기준 잠정"으로 구분, 결제일로 확정하지 않음). 수신 시각은 쓰지 않는다. 답장 결제(`reply_payments`)도 같은 모양으로 붙인다(번호는 음수, 리포트에 `답장 #R번호`). 중복 후보는 전체를 읽는다(`listReportCandidates`, 답장 후보는 `listReplyCandidates`가 조회 때 계산).
@@ -232,5 +269,6 @@ Gmail 설정, 토큰 만료와 재인증은 `docs/gmail-setup.md`, 아이폰 단
 5. 디스코드 개발자 모드를 켜고 채널 ID를 복사해 `DISCORD_CHANNEL_ID`에 넣는다
 6. `pnpm discord:send`로 `전송 성공`과 채널 메시지를 확인한다
 7. (답장 처리를 쓸 때만) Bot 화면에서 **Message Content Intent**를 켜고, 내 사용자 ID를 `DISCORD_ALLOWED_USER_IDS`에 넣는다
+8. (분류 버튼을 쓸 때만) 내 사용자 ID를 `DISCORD_ALLOWED_USER_IDS`에 넣고 `DISCORD_BUTTONS_ENABLED=true`. 인텐트·봇 권한 추가는 필요 없다
 
 인증 정보는 `.env.example`을 복사해 `.env`를 만들고 채운다. 문자 API 토큰(`SMS_API_TOKEN`)은 `pnpm sms:token`이 32바이트 랜덤 값으로 만들어 넣는다. 토큰을 화면에 출력하지 않고 클립보드로만 넘긴다. `.env`는 Git에 포함되지 않는다.

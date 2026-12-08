@@ -180,6 +180,38 @@ CREATE TABLE IF NOT EXISTS topup_reply_links (
   PRIMARY KEY (topup_event_id, reply_payment_id)
 );
 
+-- 아래 둘은 카테고리 선택 버튼 (Task 10). target_kind 'event'는 spending_events.id, 'reply'는 reply_payments.id
+-- 외래 키를 걸 수 없어(두 테이블을 가리킴) 대상이 실제 결제인지는 저장할 때 코드가 확인한다
+
+-- 분류 요청 메시지 발송 상태. 결제당 한 행이라 재처리·재시작해도 요청은 한 번만 보낸다 (상태 의미는 topup_questions와 같음)
+CREATE TABLE IF NOT EXISTS category_requests (
+  target_kind TEXT NOT NULL CHECK (target_kind IN ('event', 'reply')),
+  target_id   INTEGER NOT NULL,
+  status      TEXT NOT NULL CHECK (status IN ('pending', 'sending', 'sent', 'failed', 'uncertain')),
+  attempts    INTEGER NOT NULL DEFAULT 0,
+  last_error  TEXT,
+  -- 보낸 메시지 번호. 버튼 클릭이 이 메시지에서 왔는지 확인한다
+  message_id  TEXT,
+  created_at  TEXT NOT NULL,
+  sent_at     TEXT,
+  PRIMARY KEY (target_kind, target_id)
+);
+
+-- 사용자가 버튼으로 고른 분류. AI 분류(spending_events.category 등)는 그대로 두고 여기에만 쓴다
+-- spending_events는 재처리 때 덮어써서 거기에 쓰면 사용자 값이 사라진다. 조회할 때 이 값이 AI 값보다 먼저다
+-- 금액·결제일·이벤트 유형·확정 여부는 여기에 없다. 분류는 합계 포함 여부를 바꾸지 않는다
+CREATE TABLE IF NOT EXISTS category_overrides (
+  target_kind    TEXT NOT NULL CHECK (target_kind IN ('event', 'reply')),
+  target_id      INTEGER NOT NULL,
+  category       TEXT,
+  category_by    TEXT,
+  category_at    TEXT,
+  spending_scope TEXT CHECK (spending_scope IN ('공동생활비', '개인용돈')),
+  scope_by       TEXT,
+  scope_at       TEXT,
+  PRIMARY KEY (target_kind, target_id)
+);
+
 -- 수동 리포트(pnpm report) 발송 이력. 보낼 때마다 한 행이고 정기 발송을 막지 않는다. --dry-run은 남기지 않는다
 CREATE TABLE IF NOT EXISTS manual_report_sends (
   id          INTEGER PRIMARY KEY,

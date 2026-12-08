@@ -1,5 +1,5 @@
-import { Client, DiscordAPIError, Events, GatewayIntentBits, type SendableChannels } from "discord.js";
-import type { Messenger, MessengerError, SendOutcome } from "../../core/messenger.ts";
+import { ActionRowBuilder, ButtonBuilder, ButtonStyle, Client, DiscordAPIError, Events, GatewayIntentBits, type SendableChannels } from "discord.js";
+import type { MessageButton, Messenger, MessengerError, SendOutcome } from "../../core/messenger.ts";
 import { loadEnv } from "../env.ts";
 
 export interface DiscordOptions {
@@ -46,6 +46,13 @@ export function classifyDiscordError(error: unknown): MessengerError {
   return "unknown";
 }
 
+// 공통 버튼 모양을 디스코드 버튼 줄로 바꾼다. 한 줄에 5개, 최대 5줄 (디스코드 제한)
+export function toDiscordRows(rows: MessageButton[][]): ActionRowBuilder<ButtonBuilder>[] {
+  return rows.map((row) =>
+    new ActionRowBuilder<ButtonBuilder>().addComponents(row.map((b) => new ButtonBuilder().setCustomId(b.id).setLabel(b.label).setStyle(ButtonStyle.Secondary))),
+  );
+}
+
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<never>((_, reject) => {
@@ -88,26 +95,31 @@ export function createDiscordMessenger(options: DiscordOptions): Messenger {
     await current?.destroy();
   }
 
+  async function deliver(text: string, rows: MessageButton[][] = []): Promise<SendOutcome> {
+    if (!hasValidDiscordConfig(options)) return { ok: false, error: "config_missing" };
+    if (text.length > DISCORD_MAX_LENGTH) return { ok: false, error: "message_too_long" };
+    let sending = false;
+    try {
+      const target = await connect();
+      sending = true;
+      // @everyone 같은 멘션이 본문에 있어도 알림이 가지 않게 한다
+      // 버튼이 없으면 이전과 같은 요청을 보낸다 (리포트·충전 질문은 components를 붙이지 않음)
+      const sent = await target.send({ content: text, allowedMentions: { parse: [] }, ...(rows.length > 0 ? { components: toDiscordRows(rows) } : {}) });
+      return { ok: true, messageId: sent.id };
+    } catch (error) {
+      // 연결 단계에서 실패하면 다음 전송 때 처음부터 다시 연결한다
+      if (!channel) await close();
+      const kind = classifyDiscordError(error);
+      // send를 부르기 전의 네트워크 오류·시간 초과는 메시지가 나가지 않은 게 확실하다. 보내는 중이면 전달됐을 수 있어 그대로 둔다
+      if (!sending && (kind === "network" || kind === "timeout")) return { ok: false, error: "unavailable" };
+      return { ok: false, error: kind };
+    }
+  }
+
   return {
-    async send(text: string): Promise<SendOutcome> {
-      if (!hasValidDiscordConfig(options)) return { ok: false, error: "config_missing" };
-      if (text.length > DISCORD_MAX_LENGTH) return { ok: false, error: "message_too_long" };
-      let sending = false;
-      try {
-        const target = await connect();
-        sending = true;
-        // @everyone 같은 멘션이 본문에 있어도 알림이 가지 않게 한다
-        const sent = await target.send({ content: text, allowedMentions: { parse: [] } });
-        return { ok: true, messageId: sent.id };
-      } catch (error) {
-        // 연결 단계에서 실패하면 다음 전송 때 처음부터 다시 연결한다
-        if (!channel) await close();
-        const kind = classifyDiscordError(error);
-        // send를 부르기 전의 네트워크 오류·시간 초과는 메시지가 나가지 않은 게 확실하다. 보내는 중이면 전달됐을 수 있어 그대로 둔다
-        if (!sending && (kind === "network" || kind === "timeout")) return { ok: false, error: "unavailable" };
-        return { ok: false, error: kind };
-      }
-    },
+    send: (text) => deliver(text),
+    // 분류 버튼 (Task 10). 버튼 클릭은 이 연결이 아니라 discord/interactions.ts가 받는다
+    sendWithButtons: (text, rows) => deliver(text, rows),
     close,
   };
 }
