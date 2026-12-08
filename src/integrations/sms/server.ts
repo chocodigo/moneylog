@@ -1,12 +1,21 @@
 import { execFile } from "node:child_process";
 import { networkInterfaces } from "node:os";
+import type { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
+import type { Messenger } from "../../core/messenger.ts";
+import { kstDate } from "../../core/report.ts";
 import { isStrongToken } from "../../core/sms.ts";
+import { deliverDailyReport } from "../dailyReport.ts";
 import { openDatabase } from "../db/database.ts";
-import { createDiscordMessenger, discordOptionsFromEnv, hasValidDiscordConfig } from "../discord/client.ts";
+import { expireReportRetries, markInterruptedReportDeliveries } from "../db/repository.ts";
+import { createDiscordMessenger, DISCORD_MAX_LENGTH, discordOptionsFromEnv, hasValidDiscordConfig } from "../discord/client.ts";
 import { databasePathFromEnv, duplicateConfigFromEnv, loadEnv } from "../env.ts";
-import { extractWithOllama, ollamaOptionsFromEnv } from "../ollama/client.ts";
-import { createProcessor } from "../processing.ts";
+import { fetchOrderEmails } from "../gmail/client.ts";
+import { GmailAuthError, readGmailConfig, type GmailConfig } from "../gmail/oauth.ts";
+import { syncGmailOrders } from "../gmail/sync.ts";
+import { extractWithOllama, generateText, ollamaOptionsFromEnv } from "../ollama/client.ts";
+import { createProcessor, type Processor } from "../processing.ts";
+import { REPORT_RETRY_CRON, startScheduler, schedulerConfigFromEnv, type Job, type Scheduler } from "../scheduler.ts";
 import { askPendingTopUpQuestions } from "../topupQuestions.ts";
 import { createSmsApp } from "./app.ts";
 import { createSqliteSmsStore, importLegacyInbox } from "./store.ts";
@@ -35,6 +44,79 @@ async function shortcutUrls(port: number): Promise<string[]> {
     }
   }
   return urls;
+}
+
+// 최근 며칠을 다시 훑는다. 이미 저장한 메일은 ID만 보고 넘기므로 겹쳐도 싸다. 더 오래 꺼져 있었다면 pnpm gmail:sync --days 14
+const SCHEDULED_GMAIL_DAYS = 3;
+
+// Gmail 수집과 일간 리포트 자동 실행. 꺼져 있으면 null
+// 분석은 문자와 같은 processor 대기열 하나로 한 건씩 돌아, 같은 원본을 두 번 분석하지 않는다
+function startServerScheduler({ db, processor, messenger, ollama }: {
+  db: DatabaseSync;
+  processor: Processor;
+  messenger: Messenger;
+  ollama: ReturnType<typeof ollamaOptionsFromEnv>;
+}): Scheduler | null {
+  const config = schedulerConfigFromEnv();
+  if (!config.enabled) {
+    console.log("자동 실행 꺼짐 (SCHEDULER_ENABLED=true로 켬). 수집·리포트는 수동 명령으로 실행하세요.");
+    return null;
+  }
+  const interrupted = markInterruptedReportDeliveries(db);
+  if (interrupted > 0) console.log(`보내는 중에 꺼진 자동 리포트 ${interrupted}건은 전달 여부를 몰라 다시 보내지 않습니다 (필요하면 pnpm report).`);
+
+  const jobs: Job[] = [];
+  if (config.gmailSyncCron) {
+    let gmail: GmailConfig | null = null;
+    try {
+      gmail = readGmailConfig();
+    } catch {
+      console.log("Gmail 설정이 없어 자동 수집을 끕니다. docs/gmail-setup.md");
+    }
+    if (gmail) {
+      const gmailConfig = gmail;
+      jobs.push({
+        name: "Gmail 수집",
+        cron: config.gmailSyncCron,
+        run: async () => {
+          try {
+            const result = await syncGmailOrders(db, {
+              fetch: (options) => fetchOrderEmails(gmailConfig, options),
+              days: SCHEDULED_GMAIL_DAYS,
+              enqueue: processor.enqueue,
+            });
+            if (result.saved > 0) console.log(`[자동] Gmail 새 주문 메일 ${result.saved}건 (중복 ${result.duplicates}), 분석 ${result.queued.length}건`);
+          } catch (error) {
+            // 인증 만료(테스트 모드 약 7일)는 재인증 안내를 보여 준다. 다음 실행에서 또 시도한다
+            if (error instanceof GmailAuthError) console.log(`[자동] Gmail 수집 실패: ${error.message}`);
+            else throw error;
+          }
+          // 분석까지 끝나야 다음 수집을 시작한다 (guardJob이 겹친 실행을 건너뜀)
+          await processor.idle();
+        },
+      });
+    }
+  }
+  if (config.dailyReportCron) {
+    const report = (retryOnly: boolean) =>
+      deliverDailyReport(db, messenger, {
+        date: kstDate(),
+        summarize: (system, user) => generateText(system, user, ollama),
+        maxLength: DISCORD_MAX_LENGTH,
+        retryOnly,
+      });
+    jobs.push({ name: "일간 리포트", cron: config.dailyReportCron, run: async () => void (await report(false)) });
+    // 연결 전 일시적 실패(retry)만 다시 보낸다. 오늘 날짜만 보고, 날짜가 지난 retry는 failed로 닫는다. 할 일이 없으면 DB 조회 한 번
+    jobs.push({
+      name: "리포트 재시도",
+      cron: REPORT_RETRY_CRON,
+      run: async () => {
+        expireReportRetries(db, kstDate());
+        await report(true);
+      },
+    });
+  }
+  return startScheduler(jobs);
 }
 
 export async function startSmsServer(): Promise<void> {
@@ -71,7 +153,11 @@ export async function startSmsServer(): Promise<void> {
     .then(() => askPendingTopUpQuestions(db, messenger))
     .catch((error: unknown) => console.error(`충전 질문 오류 ${(error as Error).name}`));
 
+  // 포트를 잡은 뒤에 켠다. 서버가 이미 떠 있으면 위 listen에서 실패하므로 스케줄러가 두 벌 돌지 않는다
+  const scheduler = startServerScheduler({ db, processor, messenger, ollama });
+
   process.once("SIGINT", () => {
+    void scheduler?.stop();
     server.close();
     void messenger.close().finally(() => {
       db.close();

@@ -9,6 +9,7 @@ const HINTS: Record<MessengerError, string> = {
   channel_not_found: "채널 ID가 틀렸거나, 봇이 그 서버에 없거나, 비공개 채널이라 봇이 볼 수 없습니다. 텍스트 채널 ID인지 확인하세요.",
   forbidden: "봇이 채널을 볼 수는 있지만 메시지 보내기 권한이 없습니다. 채널 권한에서 봇에 '메시지 보내기'를 허용하세요.",
   message_too_long: "디스코드 메시지는 2000자까지입니다.",
+  unavailable: "보내기 전에 디스코드에 연결하지 못했습니다(메시지는 안 나감). 인터넷 연결을 확인하고 다시 시도하세요.",
   timeout: "디스코드 응답이 없습니다. 인터넷 연결을 확인하고 다시 시도하세요.",
   network: "디스코드 서버에 연결하지 못했습니다. 인터넷 연결을 확인하세요.",
   unknown: "알 수 없는 오류입니다. docs/discord-setup.md의 점검 순서를 보세요.",

@@ -7,6 +7,8 @@ export type MessengerError =
   | "channel_not_found" // 보낼 대화방이 없거나 봇이 볼 수 없음
   | "forbidden" // 대화방은 보이지만 보낼 권한이 없음
   | "message_too_long"
+  // 메시지를 보내기 전 연결 단계(로그인·대화방 조회)에서 네트워크 오류나 시간 초과. 보내지 않은 게 확실하고 일시적이다
+  | "unavailable"
   | "timeout"
   | "network"
   | "unknown";

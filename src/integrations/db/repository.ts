@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import {
+  comparableDate,
   comparableTime,
+  DATE_ONLY_GAP,
   DEFAULT_DUPLICATE_CONFIG,
   findDuplicateCandidates,
   inputFingerprint,
@@ -167,6 +169,7 @@ function toCheckEvent(row: Row): DuplicateCheckEvent {
     amount: row.amount === null ? null : Number(row.amount),
     merchantNormalized: (row.merchant_normalized as string | null) ?? null,
     time: comparableTime(detail),
+    date: comparableDate(detail),
   };
 }
 
@@ -315,6 +318,84 @@ export function getTopUpQuestion(db: DatabaseSync, eventId: number): { status: T
   return { status: row.status as TopUpQuestionStatus, attempts: Number(row.attempts), lastError: (row.last_error as string | null) ?? null };
 }
 
+export type ReportDeliveryStatus = "sending" | "sent" | "retry" | "failed" | "uncertain";
+
+export interface ReportDelivery {
+  status: ReportDeliveryStatus;
+  attempts: number;
+  chunksSent: number;
+  lastError: string | null;
+  nextRetryAt: string | null;
+}
+
+export function getReportDelivery(db: DatabaseSync, date: string): ReportDelivery | null {
+  const row = db.prepare("SELECT * FROM report_deliveries WHERE report_date = ?").get(date) as Row | undefined;
+  if (!row) return null;
+  return {
+    status: row.status as ReportDeliveryStatus,
+    attempts: Number(row.attempts),
+    chunksSent: Number(row.chunks_sent),
+    lastError: (row.last_error as string | null) ?? null,
+    nextRetryAt: (row.next_retry_at as string | null) ?? null,
+  };
+}
+
+// 정기 리포트 선점. 처음 보내는 날짜이거나, retry이고 재시도 시각(next_retry_at)이 지났을 때만 sending으로 바꾸고 true
+// 한 문장(upsert)이라 두 쪽이 동시에 불러도 한 쪽만 성공한다
+export function claimReportDelivery(db: DatabaseSync, date: string, now: Date = new Date()): boolean {
+  const result = db
+    .prepare(
+      `INSERT INTO report_deliveries (report_date, status, attempts, created_at) VALUES (?, 'sending', 1, ?)
+       ON CONFLICT (report_date) DO UPDATE SET status = 'sending', attempts = attempts + 1, chunks_sent = 0, last_error = NULL, next_retry_at = NULL
+       WHERE report_deliveries.status = 'retry' AND report_deliveries.next_retry_at <= ?`,
+    )
+    .run(date, now.toISOString(), now.toISOString());
+  return Number(result.changes) === 1;
+}
+
+export function finishReportDelivery(
+  db: DatabaseSync,
+  date: string,
+  { status, chunksSent, error, nextRetryAt = null }: { status: Exclude<ReportDeliveryStatus, "sending">; chunksSent: number; error: string | null; nextRetryAt?: string | null },
+): void {
+  db.prepare(
+    `UPDATE report_deliveries SET status = ?, chunks_sent = ?, last_error = ?, next_retry_at = ?, sent_at = CASE WHEN ? = 'sent' THEN ? ELSE sent_at END
+     WHERE report_date = ?`,
+  ).run(status, chunksSent, error, nextRetryAt, status, new Date().toISOString(), date);
+}
+
+// 서버 시작 때 부른다. 보내는 중에 꺼진 리포트는 전달됐는지 모르므로 uncertain으로 두고 자동으로 다시 보내지 않는다
+export function markInterruptedReportDeliveries(db: DatabaseSync): number {
+  const result = db.prepare("UPDATE report_deliveries SET status = 'uncertain', last_error = 'interrupted' WHERE status = 'sending'").run();
+  return Number(result.changes);
+}
+
+// 날짜가 지난 retry는 다시 보내지 않는다. 상태가 남아 있으면 헷갈리므로 failed(expired)로 닫는다
+export function expireReportRetries(db: DatabaseSync, today: string): number {
+  const result = db
+    .prepare("UPDATE report_deliveries SET status = 'failed', last_error = 'expired', next_retry_at = NULL WHERE status = 'retry' AND report_date < ?")
+    .run(today);
+  return Number(result.changes);
+}
+
+// 수동 리포트 발송 이력. 정기 발송 기록(report_deliveries)과 따로 둔다
+export function recordManualReportSend(
+  db: DatabaseSync,
+  { date, status, chunksSent, chunkCount, error }: { date: string; status: "sent" | "failed" | "uncertain"; chunksSent: number; chunkCount: number; error: string | null },
+): void {
+  db.prepare(
+    "INSERT INTO manual_report_sends (report_date, status, chunks_sent, chunk_count, last_error, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+  ).run(date, status, chunksSent, chunkCount, error, new Date().toISOString());
+}
+
+export function listManualReportSends(db: DatabaseSync, date: string): { status: string; chunksSent: number; lastError: string | null }[] {
+  return (db.prepare("SELECT * FROM manual_report_sends WHERE report_date = ? ORDER BY id").all(date) as Row[]).map((row) => ({
+    status: row.status as string,
+    chunksSent: Number(row.chunks_sent),
+    lastError: (row.last_error as string | null) ?? null,
+  }));
+}
+
 export interface StoredEvent {
   id: number;
   rawInputId: string;
@@ -362,6 +443,7 @@ export function listReportEvents(db: DatabaseSync, from: string, to: string): Re
          SELECT e.*, q.status AS question_status,
            COALESCE(${KST_DATE("e.approved_at")}, ${KST_DATE("e.ordered_at")}) AS paid_date,
            COALESCE(${KST_TIME("e.approved_at")}, ${KST_TIME("e.ordered_at")}) AS paid_time,
+           CASE WHEN e.approved_at IS NOT NULL THEN '결제' WHEN e.ordered_at IS NOT NULL THEN '주문' END AS paid_date_basis,
            date(r.received_at, '+9 hours') AS received_date
          FROM spending_events e
          JOIN raw_inputs r ON r.id = e.raw_input_id
@@ -385,6 +467,7 @@ export function listReportEvents(db: DatabaseSync, from: string, to: string): Re
       countsTowardTotal: row.counts_toward_total === 1,
       paidDate: (row.paid_date as string | null) ?? null,
       paidTime: (row.paid_time as string | null) ?? null,
+      paidDateBasis: (row.paid_date_basis as ReportEvent["paidDateBasis"]) ?? null,
       receivedDate: row.received_date as string,
       reasons: detail.unconfirmedReasons,
       topUpQuestion: (row.question_status as string | null) ?? null,
@@ -410,6 +493,7 @@ export function listReportCandidates(db: DatabaseSync): ReportCandidate[] {
     amount: Number(row.amount),
     merchantNormalized: row.merchant_normalized as string,
     bothCounted: row.both_counted === 1,
+    dateOnly: Number(row.time_gap_seconds) === DATE_ONLY_GAP,
   }));
 }
 
@@ -473,9 +557,9 @@ export function summarize(db: DatabaseSync): SpendingSummary {
     unconfirmed: { count: Number(unconfirmed.count), llmAmount: Number(unconfirmed.amount ?? 0) },
     topUps: bucket("SELECT COUNT(*) AS count, SUM(COALESCE(amount, llm_amount)) AS amount FROM spending_events WHERE event_type = 'TOP_UP'"),
     duplicateCandidates: { high: Number(dup.high ?? 0), low: Number(dup.low ?? 0), amount: Number(dup.amount ?? 0) },
-    // comparableTime과 같은 기준: 날짜만 있는 값(T 없음)은 결제 시각으로 보지 않는다
+    // comparableTime과 같은 기준: 시:분이 있는 승인 시각만 결제 시각이다. 주문 시각·날짜만 있는 값은 결제 시각 미확인
     paymentTimeUnknown: bucket(
-      "SELECT COUNT(*) AS count FROM spending_events WHERE event_type = 'PAYMENT' AND COALESCE(approved_at, '') NOT LIKE '%T%' AND COALESCE(ordered_at, '') NOT LIKE '%T%'",
+      "SELECT COUNT(*) AS count FROM spending_events WHERE event_type = 'PAYMENT' AND COALESCE(approved_at, '') NOT LIKE '%T%'",
     ).count,
     raw,
     topUpQuestions,

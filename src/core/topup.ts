@@ -38,7 +38,7 @@ export function buildTopUpQuestion(input: TopUpQuestionInput): string {
 
 // 메시지가 나가지 않은 게 확실한 실패. 연결·전송 전에 거절됐으므로 다시 보내도 중복이 아니다
 // timeout, network, unknown은 메신저가 받았는데 응답만 못 받았을 수 있어 자동으로 다시 보내지 않는다 (PRD 10장 중복 발송 방지)
-const NOT_SENT_ERRORS: ReadonlySet<MessengerError> = new Set(["config_missing", "auth_failed", "channel_not_found", "forbidden", "message_too_long"]);
+const NOT_SENT_ERRORS: ReadonlySet<MessengerError> = new Set(["config_missing", "auth_failed", "channel_not_found", "forbidden", "message_too_long", "unavailable"]);
 
 export function isSafeToResend(error: MessengerError): boolean {
   return NOT_SENT_ERRORS.has(error);

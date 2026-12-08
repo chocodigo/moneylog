@@ -28,16 +28,33 @@ export function normalizeMerchant(merchant: string | null): string | null {
   return name || null;
 }
 
-export type ComparedTimeKind = "승인" | "주문";
+// 승인: 시:분까지 있는 결제(승인) 시각. 결제일·주문일: 날짜만 비교한 것 (2026-12-08 사용자 결정, PRD 7.2)
+export type ComparedTimeKind = "승인" | "결제일" | "주문일";
 
-// 비교에 쓸 결제 시각. 승인 시각을 우선하고, 그다음 시:분이 있는 주문 시각이다. 둘 다 없으면 결제 시각 미확인(null)이고 후보를 만들지 않는다
-// 수신 시각은 결제 시각이 아니다: 네이버페이 전달 메일은 전달한 시각(결제 며칠 뒤)이고, 문자도 단축어가 늦게 보낼 수 있다
-// 날짜만 있는 주문일자(네이버페이 전달 메일)는 분 단위 차이를 잴 수 없어 쓰지 않는다
-export function comparableTime(record: Pick<SpendingRecord, "times">): { at: string; kind: ComparedTimeKind } | null {
-  const { approvedAt, orderedAt } = record.times;
+// 날짜만 비교한 후보의 time_gap_seconds. 분 단위 차이를 잴 수 없어서 재지 않았다는 표시다
+export const DATE_ONLY_GAP = -1;
+
+// 정확한 결제 시각. 시:분이 있는 승인 시각만 쓴다. 없으면 결제 시각 미확인(null)
+// 주문 시각은 시:분이 있어도 결제 시각이 아니다(주문일과 결제일은 근거 없이 같다고 보지 않음)
+// 수신 시각도 결제 시각이 아니다: 네이버페이 전달 메일은 전달한 시각(결제 며칠 뒤)이고, 문자도 단축어가 늦게 보낼 수 있다
+export function comparableTime(record: Pick<SpendingRecord, "times">): { at: string; kind: "승인" } | null {
+  const { approvedAt } = record.times;
   if (approvedAt?.includes("T")) return { at: approvedAt, kind: "승인" };
-  if (orderedAt?.includes("T")) return { at: orderedAt, kind: "주문" };
   return null;
+}
+
+// 시각이 없을 때 비교할 KST 날짜. 결제(승인) 날짜 → 주문 날짜 순이고, 수신·전달 날짜는 쓰지 않는다
+export function comparableDate(record: Pick<SpendingRecord, "times">): { date: string; kind: "결제일" | "주문일" } | null {
+  const { approvedAt, orderedAt } = record.times;
+  if (approvedAt) return { date: kstDateOf(approvedAt), kind: "결제일" };
+  if (orderedAt) return { date: kstDateOf(orderedAt), kind: "주문일" };
+  return null;
+}
+
+// "2026-12-06"(이미 한국 날짜) 또는 시각 문자열("...+09:00", "...Z")의 KST 날짜
+function kstDateOf(value: string): string {
+  if (!value.includes("T")) return value.slice(0, 10);
+  return new Date(new Date(value).getTime() + 9 * 3600_000).toISOString().slice(0, 10);
 }
 
 export interface DuplicateCheckEvent {
@@ -48,7 +65,8 @@ export interface DuplicateCheckEvent {
   // 교차 검증을 통과한 금액만. 미확인 금액은 비교하지 않는다
   amount: number | null;
   merchantNormalized: string | null;
-  time: { at: string; kind: ComparedTimeKind } | null;
+  time: { at: string; kind: "승인" } | null;
+  date: { date: string; kind: "결제일" | "주문일" } | null;
 }
 
 export interface DuplicateCandidate {
@@ -63,30 +81,33 @@ export interface DuplicateCandidate {
 }
 
 // 새 이벤트 하나와 기존 이벤트들을 비교해 메일·문자 중복 후보를 찾는다. 표시만 하고 지우거나 합치지 않는다
+// 양쪽 다 승인 시각이 있으면 시각 차이로 높음/낮음(5분/60분)을 나눈다
+// 한쪽이라도 날짜만 있으면(결제일·주문일) 같은 KST 날짜일 때 낮음으로만 표시한다. 날짜만으로는 높음(자동 차감)이 되지 않는다
 export function findDuplicateCandidates(
   event: DuplicateCheckEvent,
   others: DuplicateCheckEvent[],
   config: DuplicateConfig = DEFAULT_DUPLICATE_CONFIG,
 ): DuplicateCandidate[] {
-  if (event.eventType !== "PAYMENT" || event.amount === null || !event.merchantNormalized || !event.time) return [];
+  if (event.eventType !== "PAYMENT" || event.amount === null || !event.merchantNormalized || !event.date) return [];
   const candidates: DuplicateCandidate[] = [];
   for (const other of others) {
     if (other.id === event.id || other.source === event.source || other.userId !== event.userId) continue;
     if (other.eventType !== "PAYMENT" || other.amount !== event.amount || other.merchantNormalized !== event.merchantNormalized) continue;
-    if (!other.time) continue;
-    const gapSeconds = Math.abs(new Date(event.time.at).getTime() - new Date(other.time.at).getTime()) / 1000;
-    if (gapSeconds > config.lowMinutes * 60) continue;
     const [email, sms] = event.source === "email" ? [event, other] : [other, event];
-    candidates.push({
-      emailEventId: email.id,
-      smsEventId: sms.id,
-      likelihood: gapSeconds <= config.highMinutes * 60 ? "높음" : "낮음",
-      timeGapSeconds: Math.round(gapSeconds),
-      emailTimeKind: email.time!.kind,
-      smsTimeKind: sms.time!.kind,
-      amount: event.amount,
-      merchantNormalized: event.merchantNormalized,
-    });
+    const base = { emailEventId: email.id, smsEventId: sms.id, amount: event.amount, merchantNormalized: event.merchantNormalized };
+    if (event.time && other.time) {
+      const gapSeconds = Math.abs(new Date(event.time.at).getTime() - new Date(other.time.at).getTime()) / 1000;
+      if (gapSeconds > config.lowMinutes * 60) continue;
+      candidates.push({
+        ...base,
+        likelihood: gapSeconds <= config.highMinutes * 60 ? "높음" : "낮음",
+        timeGapSeconds: Math.round(gapSeconds),
+        emailTimeKind: "승인",
+        smsTimeKind: "승인",
+      });
+    } else if (other.date && other.date.date === event.date.date) {
+      candidates.push({ ...base, likelihood: "낮음", timeGapSeconds: DATE_ONLY_GAP, emailTimeKind: email.date!.kind, smsTimeKind: sms.date!.kind });
+    }
   }
   return candidates;
 }

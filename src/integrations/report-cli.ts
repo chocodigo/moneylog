@@ -2,11 +2,13 @@
 //   일간 소비 리포트를 만들어 디스코드로 보낸다. 날짜를 안 주면 한국 시간 기준 오늘이다
 //   --dry-run: 보내지 않고 화면에만 출력한다 (실제 가맹점·품목이 화면에 나온다)
 //   --no-ai: Ollama 요약 없이 만든다
-// 같은 날짜를 다시 실행하면 다시 보낸다. 같은 날짜 중복 발송 방지는 자동 실행(Task 11)과 함께 만든다
+// 같은 날짜를 다시 실행하면 다시 보낸다. 발송 이력은 manual_report_sends에 남고, 22시 정기 리포트(report_deliveries)는 막지 않는다
+// --dry-run은 이력을 남기지 않는다
 import type { Messenger } from "../core/messenger.ts";
-import { isValidDate, kstDate } from "../core/report.ts";
+import { deliveryStatus, isValidDate, kstDate } from "../core/report.ts";
 import { DISCORD_MAX_LENGTH, createDiscordMessenger, discordOptionsFromEnv } from "./discord/client.ts";
 import { openDatabase } from "./db/database.ts";
+import { recordManualReportSend } from "./db/repository.ts";
 import { databasePathFromEnv, loadEnv } from "./env.ts";
 import { generateText, ollamaOptionsFromEnv } from "./ollama/client.ts";
 import { prepareDailyReport, sendReport } from "./dailyReport.ts";
@@ -42,6 +44,15 @@ async function main(): Promise<number> {
     }
     messenger = createDiscordMessenger(discordOptionsFromEnv());
     const result = await sendReport(messenger, prepared.chunks);
+    // 수동은 자동 재시도가 없으므로 retry 대신 failed로 남긴다
+    const sendStatus = deliveryStatus(result.sent, result.error, 0);
+    recordManualReportSend(db, {
+      date,
+      status: sendStatus === "retry" ? "failed" : sendStatus,
+      chunksSent: result.sent,
+      chunkCount: prepared.chunks.length,
+      error: result.error,
+    });
     if (result.error) {
       console.error(`${status}, ${result.sent}개 보낸 뒤 실패: ${result.error} (자동으로 다시 보내지 않음. 디스코드를 확인하고 필요하면 다시 실행)`);
       return 1;

@@ -53,11 +53,11 @@ function ev(id: number, overrides: Partial<ReportEvent> = {}): ReportEvent {
   return {
     id, source: "email", eventType: "PAYMENT", merchant: `가상가게${id}`, items: [], amount: 1000 * id, llmAmount: 1000 * id,
     category: "식비", countsTowardTotal: true, paidDate: "2026-12-08", paidTime: "12:00", receivedDate: "2026-12-08",
-    reasons: [], topUpQuestion: null, ...overrides,
+    paidDateBasis: "결제", reasons: [], topUpQuestion: null, ...overrides,
   };
 }
 const cand = (emailEventId: number, smsEventId: number, likelihood: "높음" | "낮음" = "높음"): ReportCandidate => ({
-  emailEventId, smsEventId, likelihood, amount: 1000, merchantNormalized: "가상", bothCounted: true,
+  emailEventId, smsEventId, likelihood, amount: 1000, merchantNormalized: "가상", bothCounted: true, dateOnly: false,
 });
 
 test("PRD 9.1 예시 (익명화 샘플 13건): 조정 전 253,795 / 조정 43,790 / 잠정 210,005 / 확인 필요 3, 미분류 79,690 → 35,900", async () => {
@@ -88,8 +88,11 @@ test("샘플의 결제일: 날짜만 있는 주문일자는 그 날짜, 시각 �
   assert.equal(byRaw("sms-01").paidDate, null);
   assert.match(byRaw("03-forwarded").paidDate ?? "", /^\d{4}-\d{2}-\d{2}$/);
   assert.equal(byRaw("03-forwarded").paidTime, null, "날짜만 있으면 시각 표시 없음");
+  assert.equal(byRaw("03-forwarded").paidDateBasis, "주문", "네이버페이 전달 메일: 주문일로 잠정 집계");
   assert.equal(byRaw("sms-04").paidDate, "2026-12-06");
   assert.equal(byRaw("sms-04").paidTime, "12:34");
+  assert.equal(byRaw("sms-04").paidDateBasis, "결제");
+  assert.equal(byRaw("sms-01").paidDateBasis, null);
 
   // 일간과 월간이 같은 중복 조정을 쓴다: 12/06 하루치 조정액이 전체 조정액과 같다 (P1~P3 모두 12/06)
   const report = buildDailyReport({ date: "2026-12-06", events: listReportEvents(db, "2026-12-01", "2026-12-06"), candidates: listReportCandidates(db) });
@@ -99,6 +102,20 @@ test("샘플의 결제일: 날짜만 있는 주문일자는 그 날짜, 시각 �
   assert.ok(report.duplicates.every((d) => d.kind === "일대일 높음"));
   assert.equal(report.unknowns.length, 1, "sms-05 네이버페이 출금 (UNKNOWN, 합계 제외)");
   assert.equal(report.undatedToday.length, 1, "sms-01: 12/06 수신, 결제일 미확인이라 합계 제외");
+});
+
+test("주문일 기준 잠정 집계: 합계에는 넣되 결제일과 구분해 표시하고, 날짜만 같은 중복 후보는 낮음이라 차감하지 않는다", () => {
+  const events = [ev(1), ev(2, { paidDateBasis: "주문", paidTime: null }), ev(3, { source: "sms", amount: 2000 })];
+  const dateOnly: ReportCandidate = { ...cand(2, 3, "낮음"), dateOnly: true };
+  const report = buildDailyReport({ date: "2026-12-08", events, candidates: [dateOnly] });
+  assert.deepEqual(report.today.provisional, { count: 3, amount: 5000 });
+  assert.deepEqual(report.today.adjustment, { count: 0, amount: 0 });
+  assert.deepEqual(report.today.orderDated, { count: 1, amount: 2000 });
+  assert.deepEqual(report.month.orderDated, { count: 1, amount: 2000 });
+  const text = formatDailyReport(report, null);
+  assert.match(text, /그중 주문일 기준 잠정 2,000원 \(1건, 결제일 미확인\)/);
+  assert.match(text, /가상가게2 2,000원 .*#2 \(주문일 기준 잠정\)/);
+  assert.match(text, /\(낮음, 날짜만 같음, 양쪽 모두 집계\)/);
 });
 
 // 시각 형식이 섞인 값을 KST 날짜로 바꾸는지 DB에서 확인한다

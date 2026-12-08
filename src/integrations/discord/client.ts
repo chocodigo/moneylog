@@ -92,15 +92,20 @@ export function createDiscordMessenger(options: DiscordOptions): Messenger {
     async send(text: string): Promise<SendOutcome> {
       if (!hasValidDiscordConfig(options)) return { ok: false, error: "config_missing" };
       if (text.length > DISCORD_MAX_LENGTH) return { ok: false, error: "message_too_long" };
+      let sending = false;
       try {
         const target = await connect();
+        sending = true;
         // @everyone 같은 멘션이 본문에 있어도 알림이 가지 않게 한다
         await target.send({ content: text, allowedMentions: { parse: [] } });
         return { ok: true };
       } catch (error) {
         // 연결 단계에서 실패하면 다음 전송 때 처음부터 다시 연결한다
         if (!channel) await close();
-        return { ok: false, error: classifyDiscordError(error) };
+        const kind = classifyDiscordError(error);
+        // send를 부르기 전의 네트워크 오류·시간 초과는 메시지가 나가지 않은 게 확실하다. 보내는 중이면 전달됐을 수 있어 그대로 둔다
+        if (!sending && (kind === "network" || kind === "timeout")) return { ok: false, error: "unavailable" };
+        return { ok: false, error: kind };
       }
     },
     close,

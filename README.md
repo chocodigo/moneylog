@@ -16,14 +16,16 @@
 - **Gmail 연동(Task 2) 완료.** 실제 Gmail에서 쿠팡·네이버페이 결제 메일을 읽고 본문을 추출한다. 익명화 샘플 메일로 단위 테스트한다. 설정은 `docs/gmail-setup.md`.
 - **문자 수집 API(Task 3) 구현, 아이폰 실기기 전송 확인.** `pnpm start`로 맥북에서 Express 서버를 띄우면 아이폰 단축어가 `POST /sms`로 문자를 보낸다. Bearer Token 인증과 Zod 검증을 거쳐 원본을 SQLite에 저장한 뒤 `{"result":"saved"}`로 답한다. 설정과 실패 점검은 `docs/sms-shortcut-setup.md`.
 - **AI 추출·분류(Task 4) 완료.** 로컬 Ollama(qwen3.5:9b)가 메일·문자에서 소비 정보를 뽑고, 금액은 원문에서 규칙으로 뽑은 후보와 교차 검증한다. 결제 확정(금액·유형)과 분류 상태(분류됨/미분류)는 따로 판단하며, 미분류 결제도 금액이 맞으면 확정 소비에 들어간다.
-- **SQLite 저장과 중복 방지(Task 5, 5-1) 구현.** 원본을 먼저 저장하고 응답한 뒤 AI 분석을 한 건씩 돌린다. AI가 실패해도 원본은 `failed`로 남고 서버 재시작 때나 `pnpm db:process`로 다시 처리한다. 같은 출처의 같은 입력은 AI 호출 전에 걸러내고(원본은 보존), 같은 결제의 메일·문자는 중복 후보(승인·주문 시각 기준 5분 이내 높음, 60분 이내 낮음)로 표시만 한다. 실제 Gmail 15건과 문자 2건으로 전체 흐름(수집 → AI 분석 → 저장 → 재수집 중복 방지)을 확인했다. 리포트에서 중복 후보를 어떻게 셀지는 PRD 9.1장(구현은 Task 8).
+- **SQLite 저장과 중복 방지(Task 5, 5-1) 구현.** 원본을 먼저 저장하고 응답한 뒤 AI 분석을 한 건씩 돌린다. AI가 실패해도 원본은 `failed`로 남고 서버 재시작 때나 `pnpm db:process`로 다시 처리한다. 같은 출처의 같은 입력은 AI 호출 전에 걸러내고(원본은 보존), 같은 결제의 메일·문자는 중복 후보로 표시만 한다(양쪽 승인 시각 기준 5분 이내 높음, 60분 이내 낮음. 한쪽이라도 결제일·주문일만 있으면 같은 날짜일 때 낮음으로만). 실제 Gmail 15건과 문자 2건으로 전체 흐름(수집 → AI 분석 → 저장 → 재수집 중복 방지)을 확인했다. 리포트에서 중복 후보를 어떻게 셀지는 PRD 9.1장(구현은 Task 8).
 
 - **디스코드 봇(Task 6) 완료.** `pnpm discord:send`로 지정한 채널에 테스트 메시지를 보낸다(실제 채널 수신 확인). 봇 권한은 채널 보기·메시지 보내기 두 개뿐이다. 설정은 `docs/discord-setup.md`.
 - **카카오페이 충전 처리(Task 7) 구현, 디스코드 질문 수신 확인, 실제 충전 문자 확인 전.** 충전 문자는 `TOP_UP`·미확인으로 저장해 소비 합계에서 빼고, 디스코드로 사용처와 금액을 묻는다. 질문은 충전당 한 번만 보내고(재처리·재시작·재전송에도), 보내기에 실패해도 충전은 저장된 채 다음 서버 시작이나 `pnpm topup:ask`로 다시 보낸다. 답장 처리는 Task 9.
 
 - **일간 소비 리포트(Task 8) 구현, 디스코드 수신 확인.** `pnpm report`가 한국 시간 기준 하루의 확정 소비(조정 전 합계, 메일·문자 중복 조정액, 잠정 소비 합계), 카테고리별·미분류 금액, 결제 내역, 이번 달 누적, 확인 필요 내역(금액 미확인, 충전, UNKNOWN, 중복 의심, 결제일 미확인, 송금·환불)을 만들어 디스코드로 보낸다. 금액 계산은 전부 코드가 하고, Ollama는 숫자 없는 두 문장 요약만 쓴다(실패해도 리포트는 나감). 2000자를 넘으면 나눠 보낸다.
 
-진행 상황의 기준은 `docs/ROADMAP.md`다. 충전 질문 답장 처리, 스케줄러(자동 리포트), 같은 날짜 리포트 중복 발송 방지는 아직 없다.
+- **자동 실행(Task 11) 구현.** `SCHEDULER_ENABLED=true`로 `pnpm start`를 켜 두면, 서버가 5분마다 Gmail 새 주문 메일을 저장·분석하고 매일 22:00(KST)에 일간 리포트를 보낸다. 같은 날짜 리포트는 한 번만 자동 발송하며 기록은 DB에 남아 재시작해도 유지된다. 실제 서버를 임시 DB·짧은 주기로 돌려 확인했고, 실제 채널로의 22시 자동 발송은 아직 확인 전이다. 아래 "자동 실행" 참고.
+
+진행 상황의 기준은 `docs/ROADMAP.md`다. 충전 질문 답장 처리는 아직 없다.
 
 ## 메신저 전략
 
@@ -44,7 +46,7 @@ Node.js, TypeScript, pnpm, Gmail API, Express (문자 수신 API), Ollama (qwen3
 
 SQLite는 Node 26 내장 `node:sqlite`를 쓴다. 테이블 4개와 쿼리 몇 개뿐이라 Drizzle ORM은 도입하지 않았다. 설치는 각 Task에서 필요할 때 한다.
 
-현재 설치된 것은 `typescript`, `tsx`, `@types/node`, `postal-mime`(메일 MIME 파싱), `express`·`@types/express`(문자 수신 서버), `zod`(입력 검증), `discord.js`(디스코드 봇)이다. Gmail API, OAuth, Ollama는 라이브러리 없이 `fetch`로 호출한다. 나머지는 필요한 단계에서 설치한다.
+현재 설치된 것은 `typescript`, `tsx`, `@types/node`, `postal-mime`(메일 MIME 파싱), `express`·`@types/express`(문자 수신 서버), `zod`(입력 검증), `discord.js`(디스코드 봇), `node-cron`(자동 실행)이다. Gmail API, OAuth, Ollama는 라이브러리 없이 `fetch`로 호출한다. 나머지는 필요한 단계에서 설치한다.
 
 ## 설계 원칙
 
@@ -70,7 +72,7 @@ tests/fixtures/    익명화한 실제 메일·문자 샘플과 정답 (expected
 
 ## 데이터 저장 구조
 
-SQLite 파일 하나(`DATABASE_PATH`, 기본 `data/private/moneylog.db`, 권한 600)에 테이블 5개를 둔다. 상세는 `docs/PRD.md` 3.2, 7장.
+SQLite 파일 하나(`DATABASE_PATH`, 기본 `data/private/moneylog.db`, 권한 600)에 테이블 7개를 둔다. 상세는 `docs/PRD.md` 3.2, 7장.
 
 | 테이블 | 내용 |
 |---|---|
@@ -79,6 +81,8 @@ SQLite 파일 하나(`DATABASE_PATH`, 기본 `data/private/moneylog.db`, 권한 
 | `duplicate_candidates` | 메일·문자 중복 후보 (가능성, 시각 차이, 비교한 시각 종류). 표시만 하고 지우지 않는다 |
 | `topup_payment_links` | 충전↔결제 다대다 연결 (사용자 응답으로만 기록, Task 9) |
 | `topup_questions` | 충전 사용처 질문 발송 상태 (충전당 한 행) |
+| `report_deliveries` | 정기(자동) 일간 리포트 발송 상태·재시도 횟수 (날짜당 한 행) |
+| `manual_report_sends` | 수동 `pnpm report` 발송 이력 (보낼 때마다 한 행, `--dry-run`은 안 남김) |
 
 `data/`는 샘플 데이터를 만드는 단계(Task 1)에서 생성한다. 실제 이메일과 문자는 `data/private/`에만 둔다.
 
@@ -97,7 +101,7 @@ Gmail 인증이 지연되면 익명화한 샘플 이메일로 AI 분석을 먼�
 
 자세한 내용은 `docs/PRD.md` 11장을 본다.
 
-- **맥북이 켜져 있어야 한다.** Ollama와 서버를 맥북에서 돌리므로, 꺼지거나 잠자기면 수집과 자동 리포트가 멈춘다. 리포트는 수동 실행도 가능하다.
+- **맥북이 켜져 있고 깨어 있어야 한다.** Ollama, 서버, 스케줄러가 모두 맥북의 `pnpm start` 프로세스 안에서 돈다. 맥북이 꺼지거나 잠자기(뚜껑 닫힘 포함)면 Gmail 수집과 자동 리포트가 멈추고, **22:00에 잠자고 있었다면 그날 자동 리포트는 깨어난 뒤에도 보내지 않는다**(놓친 실행을 몰아서 하지 않음). 그때는 `pnpm report`로 직접 보낸다. Gmail은 깨어난 뒤 다음 주기에 최근 3일을 다시 훑으므로 3일 안의 메일은 놓치지 않는다. 더 오래 꺼져 있었다면 `pnpm gmail:sync --days 14`.
 - **같은 Wi-Fi에서만 문자 수집이 된다.** 서버는 `0.0.0.0`에 바인딩하고 Bearer Token으로 보호한다. 평문 HTTP이므로 **집의 개인 Wi-Fi 또는 개인 핫스팟에서만** 테스트하고 공용 Wi-Fi는 쓰지 않는다.
 - **단축어 주소.** 먼저 맥북의 `.local` 호스트명(`scutil --get LocalHostName`으로 확인, 예: `http://<이름>.local:3000`)을 쓴다. 아이폰에서 접근이 안 되면 맥북의 로컬 IP(`ipconfig getifaddr en0`)로 바꾼다. IP는 바뀔 수 있어 그때마다 단축어 주소를 고쳐야 한다.
 - **단축어 실패 확인.** 서버는 저장에 성공했을 때만 2xx와 `{"result":"saved"}`를 응답한다. 단축어는 상태 코드를 직접 읽기 어려워서 `result`가 `saved`가 아니면 아이폰에 알림을 띄우도록 설정한다. 서버 로그에는 문자 본문·발신자·토큰이 남지 않는다.
@@ -108,7 +112,7 @@ Gmail 인증이 지연되면 익명화한 샘플 이메일로 AI 분석을 먼�
 
 ```bash
 pnpm install
-pnpm start       # 문자 수신 서버 실행 (0.0.0.0:3000, 아이폰 단축어용 주소 출력). 남은 분석 대기·실패 원본을 이어서 처리
+pnpm start       # 문자 수신 서버 실행 (0.0.0.0:3000, 아이폰 단축어용 주소 출력). 남은 분석 대기·실패 원본을 이어서 처리. SCHEDULER_ENABLED=true면 자동 실행도
 pnpm typecheck   # 타입 검사
 pnpm test        # 단위 테스트 (메일 파싱, 문자 API, 금액·시각 규칙, 저장·중복 방지)
 pnpm gmail:auth  # Gmail OAuth 인증·재인증 (브라우저 필요)
@@ -123,11 +127,51 @@ pnpm topup:ask [--resend-uncertain]  # 못 보낸 충전 사용처 질문 발송
 pnpm report [--date YYYY-MM-DD] [--dry-run] [--no-ai]  # 일간 리포트 발송 (기본 KST 오늘). --dry-run: 보내지 않고 화면 출력, --no-ai: 요약 없이
 ```
 
-`pnpm report`는 다시 실행하면 같은 날짜 리포트를 다시 보낸다. 중간에 실패하면 멈추고 자동으로 다시 보내지 않으므로 디스코드를 확인한 뒤 다시 실행한다.
+`pnpm report`는 다시 실행하면 같은 날짜 리포트를 다시 보낸다. 중간에 실패하면 멈추고 자동으로 다시 보내지 않으므로 디스코드를 확인한 뒤 다시 실행한다. 수동 발송 이력은 `manual_report_sends`에 따로 남고 22시 정기 리포트를 막지 않는다(수동으로 보낸 날도 22시 리포트는 나간다). `--dry-run`은 어떤 이력도 바꾸지 않는다.
+
+### 자동 실행 (Task 11)
+
+`.env`에 다음을 넣고 `pnpm start`를 켜 두면 서버 안에서 돈다. 기본은 꺼짐이다(테스트·수동 명령 중에 실제 채널로 나가지 않게).
+
+```bash
+SCHEDULER_ENABLED=true
+GMAIL_SYNC_CRON=*/5 * * * *    # 5분마다 Gmail 수집 (비우면 끔)
+DAILY_REPORT_CRON=0 22 * * *   # 매일 22:00 일간 리포트 (비우면 끔)
+```
+
+**cron 표현식:** 칸은 `분 시 일 월 요일`이고 시간대는 Asia/Seoul로 고정했다. `*/5 * * * *`는 "분이 5로 나누어떨어질 때마다", `0 22 * * *`는 "매일 22시 0분"이다. 맨 앞에 초 칸을 더한 6칸도 되므로 테스트할 때는 `*/20 * * * * *`(20초마다)처럼 짧게 준다. 표현식이 틀리면 서버가 시작하지 않는다.
+
+**호출 흐름:**
+
+1. `src/index.ts` → `startSmsServer()` (`src/integrations/sms/server.ts`): DB를 열고, 분석 대기열(`createProcessor`)과 디스코드 메신저를 하나씩 만든 뒤 포트를 연다.
+2. 포트를 연 뒤 `startServerScheduler()`: 설정을 읽고(`schedulerConfigFromEnv`), 보내는 중에 꺼진 리포트를 `uncertain`으로 바꾼 뒤(`markInterruptedReportDeliveries`), 작업 세 개(Gmail 수집, 일간 리포트, 리포트 재시도)를 `startScheduler()`(`src/integrations/scheduler.ts`)에 등록한다. 서버가 이미 떠 있으면 포트 열기에서 실패하므로 스케줄러가 두 벌 돌지 않는다.
+3. 각 작업은 `guardJob()`으로 감싼다. 이전 실행이 안 끝났으면 이번 실행은 건너뛰고, 오류는 종류만 로그로 남기고 삼켜서 서버는 계속 돈다.
+4. **Gmail 수집:** `syncGmailOrders()`(`src/integrations/gmail/sync.ts`, `pnpm gmail:sync`와 같은 함수)가 최근 3일 주문 메일 중 처음 보는 것만 원본 저장(`saveEmail`) → 문자와 **같은** 분석 대기열에 넣고 → 분석이 끝날 때까지 기다린다(`processor.idle()`).
+5. **일간 리포트:** `deliverDailyReport()`(`src/integrations/dailyReport.ts`): 오늘 날짜 행이 이미 있으면(재시도 시각이 된 `retry` 제외) 끝 → 리포트 생성(`prepareDailyReport`, Task 8) → 행 선점(`claimReportDelivery`, `sending`) → 전송(`sendReport`) → 상태 결정(`deliveryStatus`, `src/core/report.ts`) → 결과 기록(`finishReportDelivery`).
+6. **리포트 재시도:** 1분마다(`REPORT_RETRY_CRON`) 날짜가 지난 `retry`를 `failed`로 닫고(`expireReportRetries`), 오늘 날짜가 `retry`이고 `next_retry_at`이 지났을 때만 `deliverDailyReport(..., { retryOnly: true })`로 다시 보낸다. 행이 없으면 아무것도 안 하므로 22시 전에 리포트가 나가지 않는다.
+
+**리포트 발송 상태 (`report_deliveries`):**
+
+| 상태 | 뜻 | 다음 실행 |
+|---|---|---|
+| `sent` | 보냄 | 건너뜀 |
+| `retry` | 보내기 전 연결 단계에서 네트워크 오류·시간 초과(`unavailable`). 안 나간 게 확실하고 일시적 | 5분 뒤 다시 보냄. 최대 3회, 같은 날짜만 |
+| `failed` | 안 나간 게 확실하지만 다시 해도 같음 (설정 없음, 인증·채널·권한, 길이 초과), 재시도 소진, 날짜 지난 `retry`(`expired`) | 자동으로 안 보냄. 고친 뒤 `pnpm report` |
+| `uncertain` | 전달 여부를 모름 (보내는 중 시간 초과·네트워크, 알 수 없음, 일부만 나감, 보내는 중 꺼짐) | 자동으로 안 보냄. 디스코드 확인 후 필요하면 `pnpm report` |
+
+재시도 횟수(`attempts`)와 다음 시각(`next_retry_at`)은 DB에 있어 서버를 다시 켜도 이어진다. **설정·인증 오류는 자동 재시도하지 않는다.** 예를 들어 디스코드 토큰을 재발급하고 `.env`를 안 고치면 22시에 `auth_failed`로 그날 리포트가 나가지 않고 서버 터미널 로그에만 남는다. 그때는 설정을 고친 뒤 `pnpm report`로 보낸다.
+
+**실제 발송을 미리 확인하려면** 임시 DB(`DATABASE_PATH=<임시 경로>`)로 `DAILY_REPORT_CRON`을 1~2분 뒤로 잡는다. 실제 DB로 하면 그날 날짜에 `sent`가 기록되어 그날 22시 리포트는 건너뛴다.
+
+**동시 실행:** Node는 한 스레드에서 돌고 `node:sqlite`는 동기라서 SQL 문장이 서로 끼어들지 않는다. 문제는 `await` 사이에 끼어드는 다른 작업인데, 문자·Gmail·재시작 대기분의 AI 분석이 모두 한 대기열에서 한 건씩 돌아서 같은 원본을 두 번 분석하지 않는다. 리포트는 행 선점이 한 문장(upsert)이라 두 실행이 겹쳐도 한 번만 보낸다. **남은 문제:** 서버가 켜진 채로 `pnpm db:process`를 돌리면 대기열이 두 개가 되어 같은 원본을 두 번 분석할 수 있다(저장은 원본당 하나라 중복 이벤트는 안 생김). `pnpm db:process`는 서버를 끄고 실행한다.
+
+**setInterval과 node-cron:** `setInterval(fn, 5분)`은 "켜진 시점부터 5분 간격"이라 서버를 켠 시각에 따라 실행 시각이 달라지고, "매일 22시"를 표현하려면 직접 시각을 계산해야 한다. node-cron(4.6.0)은 표현식에 맞는 다음 벽시계 시각(시간대 반영)을 계산해 그때까지 `setTimeout`으로 기다리고, 실행 뒤 다시 다음 시각을 계산한다. 그래서 "정각 22:00", "5분 단위"를 그대로 쓸 수 있다. 예정 시각보다 1초 넘게 늦게 깨어나면(잠자기 등) 그 실행은 "놓침"으로 로그만 남기고 실행하지 않는다. 둘 다 프로세스 안의 타이머라, 프로세스가 꺼지거나 맥북이 잠들면 실행되지 않는 한계는 같다(OS의 `launchd`·`cron`과 다름).
+
+**종료와 재시작:** Ctrl+C를 누르면 앞으로의 실행을 멈추고(`scheduler.stop`) 서버와 DB를 닫는다. 이미 돌던 작업은 끝까지 가지 못할 수 있다. 분석 대기 중이던 원본은 `pending`·`processing`으로 남아 다음 시작 때 이어서 처리하고, 이때 로그에 `처리 오류 ... Error`가 한 줄 남을 수 있다(DB가 먼저 닫혀서). 재시작하면 날짜별 발송 기록이 남아 있어 이미 보낸 날짜는 다시 보내지 않는다.
 
 ### 일간 리포트 흐름
 
-1. **SQL** (`listReportEvents`): 저장된 시각 형식이 섞여 있어(`+09:00`, `Z`, 날짜만) `date(x, '+9 hours')`로 KST 결제일을 만든 뒤 이번 달 1일~리포트 날짜를 조회한다. 결제일은 승인 → 주문 시각이고 수신 시각은 쓰지 않는다. 중복 후보는 전체를 읽는다(`listReportCandidates`).
+1. **SQL** (`listReportEvents`): 저장된 시각 형식이 섞여 있어(`+09:00`, `Z`, 날짜만) `date(x, '+9 hours')`로 KST 결제일을 만든 뒤 이번 달 1일~리포트 날짜를 조회한다. 결제일은 승인 시각이고, 없으면 주문일로 **잠정** 집계한다(리포트에 "주문일 기준 잠정"으로 구분, 결제일로 확정하지 않음). 수신 시각은 쓰지 않는다. 중복 후보는 전체를 읽는다(`listReportCandidates`).
 2. **TypeScript core** (`src/core/report.ts`): 중복 조정 대상을 후보 전체로 한 번 정하고(일대일 높음 쌍의 문자 쪽), 확정 `PAYMENT`만 합산해 조정 전·조정액·잠정 합계와 카테고리별·미분류를 계산한다. 일간과 월간이 같은 함수를 쓴다.
 3. **Ollama** (선택): 숫자 없는 사실(카테고리 순서, 확인 필요 항목 이름)로 두 문장 요약. 숫자가 들어가면 버린다.
 4. **메신저**: 2000자 이하로 나눠 `Messenger.send`로 보낸다. 디스코드를 모르는 공통 인터페이스라 카카오톡으로 바꿔도 리포트 코드는 그대로다.

@@ -31,6 +31,8 @@ export function createProcessor(db: DatabaseSync, { extract, model, config, maxA
   let chain: Promise<void> = Promise.resolve();
 
   async function processOne(id: string): Promise<void> {
+    // 서버 종료(Ctrl+C)로 DB가 닫힌 뒤의 대기분은 건너뛴다. 원본은 pending으로 남아 다음 시작 때 이어서 처리한다
+    if (!db.isOpen) return;
     const raw = getRawInput(db, id);
     if (!raw || raw.status === "processed" || raw.status === "duplicate") return;
     markProcessing(db, id);

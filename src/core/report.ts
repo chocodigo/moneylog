@@ -1,4 +1,6 @@
+import type { MessengerError } from "./messenger.ts";
 import type { EventType } from "./spending.ts";
+import { isSafeToResend } from "./topup.ts";
 
 // 일간 소비 리포트 (PRD 9장, 9.1). 금액·날짜·중복 조정은 전부 여기서 코드로 계산한다
 // AI는 이 결과를 보고 짧은 요약 문장만 쓴다. 숫자는 쓰지 못하게 막는다 (acceptAiSummary)
@@ -20,6 +22,8 @@ export interface ReportEvent {
   paidDate: string | null;
   // 표시용 결제 시각(KST HH:MM). 날짜만 있으면 null
   paidTime: string | null;
+  // paidDate를 무엇으로 정했는지. 주문: 결제일을 몰라 주문일로 잠정 집계한 것(결제일로 확정하지 않음, 2026-12-08 사용자 결정)
+  paidDateBasis: "결제" | "주문" | null;
   // 수신일(KST). 결제일 미확인 건을 어느 날 리포트에 "확인 필요"로 보여 줄지만 정한다. 합계에는 쓰지 않는다
   receivedDate: string;
   reasons: string[];
@@ -35,6 +39,8 @@ export interface ReportCandidate {
   merchantNormalized: string;
   // 두 이벤트가 지금도 확정 소비인지. 재처리로 바뀌었으면 조정하지 않는다
   bothCounted: boolean;
+  // 시각 없이 날짜(결제일·주문일)만 같아서 잡은 후보. 항상 낮음이라 자동 차감하지 않는다
+  dateOnly: boolean;
 }
 
 export interface Bucket {
@@ -52,6 +58,8 @@ export interface SpendingTotals {
   // 아래 둘은 잠정 소비 합계의 하위 항목이다. 카테고리별 합 + 미분류 = 잠정 소비 합계
   byCategory: { category: string; count: number; amount: number }[];
   uncategorized: Bucket;
+  // 잠정 소비 합계 중 결제일을 몰라 주문일로 잠정 집계한 결제 (하위 항목, 추가 합산 아님)
+  orderDated: Bucket;
 }
 
 const sum = (events: ReportEvent[]): Bucket => ({ count: events.length, amount: events.reduce((t, e) => t + (e.amount ?? 0), 0) });
@@ -97,6 +105,7 @@ export function summarizeSpending(events: ReportEvent[], deducted: ReadonlyMap<n
       .map(([category, list]) => ({ category, ...sum(list) }))
       .sort((a, b) => b.amount - a.amount),
     uncategorized: sum(kept.filter((e) => e.category === null)),
+    orderDated: sum(kept.filter((e) => e.paidDateBasis === "주문")),
   };
 }
 
@@ -158,6 +167,23 @@ export function buildDailyReport({ date, events, candidates }: DailyReportInput)
   };
 }
 
+// 자동 리포트 재시도 (2026-12-08 사용자 결정). 보내지 않은 게 확실한 일시적 오류(unavailable)만 5분 간격으로 최대 3회
+export const REPORT_RETRY = { maxRetries: 3, delayMinutes: 5 } as const;
+
+export type DeliveryStatus = "sent" | "retry" | "failed" | "uncertain";
+
+// 발송 결과를 상태로 바꾼다
+// - 한 조각이라도 나갔으면 다시 보내면 중복이라 uncertain
+// - unavailable(연결 전 실패)은 재시도가 남았으면 retry, 다 썼으면 failed
+// - 설정·인증·채널·권한·길이 오류는 다시 해도 같으므로 failed (자동 재시도 없음)
+// - 시간 초과·네트워크·알 수 없음은 전달됐을 수 있어 uncertain
+export function deliveryStatus(sent: number, error: MessengerError | null, retriesLeft: number): DeliveryStatus {
+  if (error === null) return "sent";
+  if (sent > 0) return "uncertain";
+  if (error === "unavailable") return retriesLeft > 0 ? "retry" : "failed";
+  return isSafeToResend(error) ? "failed" : "uncertain";
+}
+
 // 한국 시간 기준 오늘 날짜(YYYY-MM-DD). toISOString()은 UTC라 KST 0~9시에 전날이 된다
 export function kstDate(now: Date = new Date()): string {
   return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Seoul", year: "numeric", month: "2-digit", day: "2-digit" }).format(now);
@@ -190,6 +216,7 @@ function totalsLines(t: SpendingTotals, needsReview: number | null): string[] {
     `중복 조정액 ${t.adjustment.amount > 0 ? "-" : ""}${won(t.adjustment.amount)} (${t.adjustment.count}건)`,
     `잠정 소비 합계 ${won(t.provisional.amount)} (${t.provisional.count}건)`,
   ];
+  if (t.orderDated.count > 0) lines.push(`  그중 주문일 기준 잠정 ${won(t.orderDated.amount)} (${t.orderDated.count}건, 결제일 미확인)`);
   // PRD 9.1 네 번째 값. 사용자 확인 기능(Task 9·10) 전이라 관련 후보 전부다
   if (needsReview !== null) lines.push(`중복 확인 필요 ${needsReview}건`);
   return lines;
@@ -214,8 +241,10 @@ export function formatDailyReport(report: DailyReport, aiSummary: string | null)
 
     lines.push("■ 결제 내역");
     for (const e of r.payments) {
-      const time = e.paidTime ? `${e.paidTime} ` : "";
-      const note = e.deductedFor !== null ? ` (메일 #${e.deductedFor}와 같은 결제로 보고 잠정 제외)` : "";
+      const ordered = e.paidDateBasis === "주문";
+      const time = e.paidTime ? `${ordered ? "주문 " : ""}${e.paidTime} ` : "";
+      const note =
+        (ordered ? " (주문일 기준 잠정)" : "") + (e.deductedFor !== null ? ` (메일 #${e.deductedFor}와 같은 결제로 보고 잠정 제외)` : "");
       lines.push(`- ${time}${merchantOf(e)}${itemsOf(e)} ${won(e.amount!)} [${e.category ?? "미분류"}] ${sourceLabel(e)} #${e.id}${note}`);
     }
     lines.push("");
@@ -250,7 +279,8 @@ export function formatDailyReport(report: DailyReport, aiSummary: string | null)
     review.push(`메일·문자 중복 의심 ${r.duplicates.length}건`);
     for (const c of r.duplicates) {
       const how = c.deducted ? "잠정 한 번만 집계" : "양쪽 모두 집계";
-      review.push(`  · ${c.merchantNormalized} ${won(c.amount)} 메일 #${c.emailEventId} ↔ 문자 #${c.smsEventId} (${c.kind}, ${how})`);
+      const basis = c.dateOnly ? ", 날짜만 같음" : "";
+      review.push(`  · ${c.merchantNormalized} ${won(c.amount)} 메일 #${c.emailEventId} ↔ 문자 #${c.smsEventId} (${c.kind}${basis}, ${how})`);
     }
   }
   if (r.undatedToday.length > 0) {

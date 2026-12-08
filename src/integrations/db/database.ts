@@ -100,6 +100,36 @@ CREATE TABLE IF NOT EXISTS topup_questions (
   created_at     TEXT NOT NULL,
   sent_at        TEXT
 );
+
+-- 정기(자동) 일간 리포트 발송 기록 (Task 11). 날짜당 한 행이라 서버를 다시 켜도 같은 날짜는 한 번만 자동 발송한다
+-- 수동 실행(pnpm report)은 manual_report_sends에 따로 남기고 이 표는 건드리지 않는다
+CREATE TABLE IF NOT EXISTS report_deliveries (
+  report_date   TEXT PRIMARY KEY,
+  -- sending: 보내는 중(서버 시작 때 남아 있으면 uncertain으로 바꿈), sent: 보냄,
+  -- retry: 연결 전 일시적 실패라 next_retry_at에 다시 보냄(같은 날짜만, 최대 3회),
+  -- failed: 안 나간 게 확실하지만 자동으로 다시 보내지 않음(설정·인증 오류, 재시도 소진, 날짜 지남),
+  -- uncertain: 전달 여부를 모름(자동으로 다시 보내지 않음)
+  status        TEXT NOT NULL CHECK (status IN ('sending', 'sent', 'retry', 'failed', 'uncertain')),
+  -- 보낸 횟수(첫 발송 포함). 재시도 횟수는 attempts - 1
+  attempts      INTEGER NOT NULL DEFAULT 0,
+  -- 나눠 보낸 메시지 중 성공한 개수 (2000자 분할)
+  chunks_sent   INTEGER NOT NULL DEFAULT 0,
+  last_error    TEXT,
+  next_retry_at TEXT,
+  created_at    TEXT NOT NULL,
+  sent_at       TEXT
+);
+
+-- 수동 리포트(pnpm report) 발송 이력. 보낼 때마다 한 행이고 정기 발송을 막지 않는다. --dry-run은 남기지 않는다
+CREATE TABLE IF NOT EXISTS manual_report_sends (
+  id          INTEGER PRIMARY KEY,
+  report_date TEXT NOT NULL,
+  status      TEXT NOT NULL CHECK (status IN ('sent', 'failed', 'uncertain')),
+  chunks_sent INTEGER NOT NULL,
+  chunk_count INTEGER NOT NULL,
+  last_error  TEXT,
+  created_at  TEXT NOT NULL
+);
 `;
 
 export function openDatabase(path: string = DEFAULT_DATABASE_PATH): DatabaseSync {

@@ -5,7 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  comparableDate,
   comparableTime,
+  DATE_ONLY_GAP,
   DEFAULT_DUPLICATE_CONFIG,
   findDuplicateCandidates,
   normalizeMerchant,
@@ -224,7 +226,8 @@ test("중복 후보 시간 기준: 5분 이내 높음, 60분 이내 낮음, 그 
   const base = "2026-12-06T12:00:00+09:00";
   const at = (seconds: number) => new Date(new Date(base).getTime() + seconds * 1000).toISOString();
   const ev = (id: number, source: "email" | "sms", seconds: number, over: Partial<DuplicateCheckEvent> = {}): DuplicateCheckEvent => ({
-    id, userId: "me", source, eventType: "PAYMENT", amount: 10000, merchantNormalized: "쿠팡", time: { at: at(seconds), kind: "승인" }, ...over,
+    id, userId: "me", source, eventType: "PAYMENT", amount: 10000, merchantNormalized: "쿠팡", time: { at: at(seconds), kind: "승인" },
+    date: { date: "2026-12-06", kind: "결제일" }, ...over,
   });
   const email = ev(1, "email", 0);
   const likelihood = (other: DuplicateCheckEvent, config = DEFAULT_DUPLICATE_CONFIG) => findDuplicateCandidates(email, [other], config)[0]?.likelihood ?? null;
@@ -238,7 +241,11 @@ test("중복 후보 시간 기준: 5분 이내 높음, 60분 이내 낮음, 그 
   assert.equal(likelihood(ev(2, "sms", 0, { amount: null })), null, "미확인 금액은 비교하지 않는다");
   assert.equal(likelihood(ev(2, "sms", 0, { merchantNormalized: "쿠팡이츠" })), null);
   assert.equal(likelihood(ev(2, "sms", 0, { eventType: "TOP_UP" })), null);
-  assert.equal(likelihood(ev(2, "sms", 0, { time: null })), null, "날짜만 있는 주문일자 등 비교할 시각이 없으면 후보 아님");
+  // 2026-12-08 사용자 결정: 한쪽이라도 날짜만 있으면 같은 KST 날짜일 때 낮음으로만 (높음·자동 차감 없음)
+  const dateOnly = findDuplicateCandidates(email, [ev(2, "sms", 0, { time: null, date: { date: "2026-12-06", kind: "주문일" } })])[0];
+  assert.deepEqual([dateOnly?.likelihood, dateOnly?.timeGapSeconds, dateOnly?.emailTimeKind, dateOnly?.smsTimeKind], ["낮음", DATE_ONLY_GAP, "결제일", "주문일"]);
+  assert.equal(likelihood(ev(2, "sms", 0, { time: null, date: { date: "2026-12-07", kind: "주문일" } })), null, "날짜가 다르면 후보 아님");
+  assert.equal(likelihood(ev(2, "sms", 0, { time: null, date: null })), null, "결제일·주문일 모두 없으면 후보 아님");
   assert.equal(likelihood(ev(2, "sms", 120), { ...DEFAULT_DUPLICATE_CONFIG, highMinutes: 1 }), "낮음");
 });
 
@@ -248,7 +255,12 @@ test("승인·주문 시:분이 없으면 결제 시각 미확인: 수신·전�
   });
   assert.equal(comparableTime(times({ orderedAt: "2026-11-21" })), null, "네이버페이 전달 메일: 날짜만 있는 주문일자 + 전달 시각");
   assert.equal(comparableTime(times({})), null, "시각 없는 문자(sms-01 형식)");
-  assert.deepEqual(comparableTime(times({ orderedAt: "2026-12-06T12:00:00+09:00" })), { at: "2026-12-06T12:00:00+09:00", kind: "주문" });
+  // 주문 시각은 시:분이 있어도 결제 시각이 아니다 (주문일과 결제일 구분, 2026-12-08 사용자 결정). 날짜 비교에만 쓴다
+  assert.equal(comparableTime(times({ orderedAt: "2026-12-06T12:00:00+09:00" })), null);
+  assert.deepEqual(comparableDate(times({ orderedAt: "2026-12-06T23:30:00+09:00" })), { date: "2026-12-06", kind: "주문일" });
+  assert.deepEqual(comparableDate(times({ approvedAt: "2026-12-06T15:30:00.000Z" })), { date: "2026-12-07", kind: "결제일" }, "UTC를 KST 날짜로");
+  assert.deepEqual(comparableDate(times({ orderedAt: "2026-11-21" })), { date: "2026-11-21", kind: "주문일" });
+  assert.equal(comparableDate(times({})), null, "수신 시각은 날짜 비교에도 쓰지 않는다");
   assert.deepEqual(comparableTime(times({ approvedAt: "2026-12-06T12:01:00+09:00", orderedAt: "2026-12-06T12:00:00+09:00" }))?.kind, "승인");
 
   // 실제 전달 메일(04-forwarded)과, 그 전달 시각에 승인된 같은 가맹점·금액 문자. 이전 규칙(수신 시각 대체)이면 높음 후보였다
