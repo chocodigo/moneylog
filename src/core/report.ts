@@ -1,3 +1,4 @@
+import { relatedEmailNote } from "./emailFirst.ts";
 import type { MessengerError } from "./messenger.ts";
 import type { EventType } from "./spending.ts";
 import { isSafeToResend } from "./topup.ts";
@@ -31,6 +32,8 @@ export interface ReportEvent {
   reasons: string[];
   // 충전 사용처 질문 상태 (TOP_UP만)
   topUpQuestion: string | null;
+  // 네이버페이 출금 문자(UNKNOWN)와 같은 날짜·금액의 네이버페이 메일 번호. 관련 가능성 표시만 하고 연결하지 않는다 (Task 17)
+  relatedEmails?: number[];
 }
 
 export interface ReportCandidate {
@@ -309,7 +312,7 @@ export function formatDailyReport(report: DailyReport, aiSummary: string | null)
   }
   if (r.unknowns.length > 0) {
     review.push(`판별 불가(UNKNOWN) ${r.unknowns.length}건 (합계 제외)`);
-    for (const e of r.unknowns) review.push(`  · ${merchantOf(e)} ${aiAmount(e)} #${e.id}`);
+    for (const e of r.unknowns) review.push(`  · ${merchantOf(e)} ${aiAmount(e)} #${e.id}${relatedEmailNote(e.relatedEmails ?? [])}`);
   }
   if (r.duplicates.length > 0) {
     review.push(`메일·문자 중복 의심 ${r.duplicates.length}건`);

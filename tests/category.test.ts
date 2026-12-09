@@ -329,5 +329,6 @@ test("기능이 꺼져 있으면(askCategories 없음) 요청을 만들지 않�
 
   const plain: Messenger = { send: messenger.send, close: messenger.close };
   assert.equal((await askPendingCategoryRequests(db, plain, { createMissing: true, log: silent })).skipped, 1);
-  assert.equal(getCategoryRequest(db, { kind: "event", id: paymentId(db) })!.status, "pending");
+  // 요청 행은 실제로 물을 쪽을 고를 때만 만든다(Task 17). 다음 --all 때 다시 찾는다
+  assert.equal(getCategoryRequest(db, { kind: "event", id: paymentId(db) }), null);
 });

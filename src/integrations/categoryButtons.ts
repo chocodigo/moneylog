@@ -13,13 +13,15 @@ import {
 } from "../core/classification.ts";
 import type { ButtonClick, ButtonResponder, Messenger } from "../core/messenger.ts";
 import { isSafeToResend } from "../core/topup.ts";
+import { transaction } from "./db/database.ts";
 import {
   claimCategoryRequest,
-  createMissingCategoryRequests,
+  decideEventQuestion,
   ensureCategoryRequest,
   finishCategoryRequest,
   getCategoryRequest,
   getCategoryTarget,
+  listMissingCategoryTargets,
   listSendableCategoryRequests,
   saveUserChoice,
   type CategoryRequestStatus,
@@ -31,37 +33,57 @@ export interface CategoryAskOptions {
   includeUncertain?: boolean;
   // 금액·가맹점은 남기지 않는다. 결제 번호와 상태만
   log?: (line: string) => void;
+  // 이메일 우선 유예(Task 17)가 끝났는지 볼 시각. 테스트에서 시계를 바꾼다
+  now?: () => Date;
 }
 
 // 미분류 결제 하나에 분류 요청(버튼 메시지)을 보낸다. 충전 질문(askTopUpQuestion)과 같은 선점 → 전송 → 상태 기록
 // 결제당 한 번만 보낸다. 실패는 throw하지 않고 상태로 남기고, 결제 데이터는 그대로다
+// 메일·문자 결제는 같은 결제로 보이는 쌍에 한 번만 묻는다(Task 17): 짝에게 이미 물었거나 분류가 끝났으면 보내지 않고,
+// 남기는 쪽이 짝이면 짝에게 보낸다. 고르기와 선점을 한 트랜잭션으로 해서 서버와 수동 명령이 겹쳐도 쌍에 하나만 나간다
 export async function askCategory(
   db: DatabaseSync,
   messenger: Messenger,
   target: CategoryTargetRef,
-  { includeUncertain = false, log = console.log }: CategoryAskOptions = {},
+  { includeUncertain = false, log = console.log, now = () => new Date() }: CategoryAskOptions = {},
 ): Promise<CategoryRequestStatus | "skipped"> {
   if (!messenger.sendWithButtons) return "skipped";
-  ensureCategoryRequest(db, target);
-  const info = getCategoryTarget(db, target);
-  if (!info || !claimCategoryRequest(db, target, { includeUncertain })) return "skipped";
+  const claimed = transaction(db, () => {
+    let chosen = target;
+    if (target.kind === "event") {
+      const decision = decideEventQuestion(db, target.id, now());
+      if (!decision) return null;
+      if ("skip" in decision) {
+        log(`분류 요청 ${targetLabel(target)} 보내지 않음: ${decision.skip}`);
+        return null;
+      }
+      chosen = { kind: "event", id: decision.ask };
+      if (chosen.id !== target.id) log(`분류 요청 ${targetLabel(target)} → 같은 결제로 보이는 ${targetLabel(chosen)}에 묻기`);
+    }
+    // 고른 쪽에만 요청 행을 만든다. 묻지 않은 쪽에는 행이 없어 서버를 다시 켜도 다시 보내지 않는다
+    ensureCategoryRequest(db, chosen);
+    const info = getCategoryTarget(db, chosen);
+    return info && claimCategoryRequest(db, chosen, { includeUncertain }) ? { ref: chosen, info } : null;
+  });
+  if (!claimed) return "skipped";
+  const { ref, info } = claimed;
   const { text, rows } = buildCategoryMessage(info);
   const outcome = await messenger.sendWithButtons(text, rows);
   const status = outcome.ok ? "sent" : isSafeToResend(outcome.error) ? "failed" : "uncertain";
-  finishCategoryRequest(db, target, { status, error: outcome.ok ? null : outcome.error, messageId: outcome.ok ? (outcome.messageId ?? null) : null });
+  finishCategoryRequest(db, ref, { status, error: outcome.ok ? null : outcome.error, messageId: outcome.ok ? (outcome.messageId ?? null) : null });
   log(`분류 요청 ${targetLabel(info)} ${status}${outcome.ok ? "" : ` ${outcome.error}`}`);
   return status;
 }
 
-// 아직 못 보낸 요청을 보낸다. createMissing: 기능 이전에 저장된 미분류 결제까지 요청을 만든다(수동 명령 --all)
+// 아직 못 보낸 요청을 보낸다. createMissing: 기능 이전에 저장된 미분류 결제까지 묻는다(수동 명령 --all)
 export async function askPendingCategoryRequests(
   db: DatabaseSync,
   messenger: Messenger,
   options: CategoryAskOptions & { createMissing?: boolean } = {},
 ): Promise<Record<CategoryRequestStatus | "skipped", number>> {
-  if (options.createMissing) createMissingCategoryRequests(db);
   const counts = { pending: 0, sending: 0, sent: 0, failed: 0, uncertain: 0, skipped: 0 };
-  for (const target of listSendableCategoryRequests(db, options)) counts[await askCategory(db, messenger, target, options)] += 1;
+  const targets = [...listSendableCategoryRequests(db, options), ...(options.createMissing ? listMissingCategoryTargets(db) : [])];
+  for (const target of targets) counts[await askCategory(db, messenger, target, options)] += 1;
   return counts;
 }
 

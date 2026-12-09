@@ -62,3 +62,15 @@ export async function syncGmailOrders(
   for (const id of result.queued) void enqueue(id);
   return result;
 }
+
+// 정기 수집과 즉시 수집(Task 17)이 동시에 돌지 않게 한다. 수집 중에 또 부르면 새로 시작하지 않고 진행 중인 수집을 기다린다
+// 진행 중이던 수집이 새 메일 도착 전에 목록을 받았을 수 있지만, 1분·5분 뒤 재확인과 5분 정기 수집이 이어서 본다
+export function createGmailSyncRunner(run: () => Promise<GmailSyncResult>): () => Promise<GmailSyncResult> {
+  let current: Promise<GmailSyncResult> | null = null;
+  return () => {
+    current ??= run().finally(() => {
+      current = null;
+    });
+    return current;
+  };
+}

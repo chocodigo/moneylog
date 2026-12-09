@@ -14,11 +14,12 @@ import { createDiscordReceiver, replyReceiverConfigFromEnv, type Receiver } from
 import { databasePathFromEnv, duplicateConfigFromEnv, loadEnv } from "../env.ts";
 import { fetchOrderEmails } from "../gmail/client.ts";
 import { GmailAuthError, readGmailConfig, type GmailConfig } from "../gmail/oauth.ts";
-import { syncGmailOrders } from "../gmail/sync.ts";
+import { createGmailSyncRunner, syncGmailOrders, type GmailSyncResult } from "../gmail/sync.ts";
 import { extractWithOllama, generateText, interpretQueryWithOllama, interpretReplyWithOllama, ollamaOptionsFromEnv } from "../ollama/client.ts";
 import { createProcessor, type Processor } from "../processing.ts";
 import { REPORT_RETRY_CRON, startScheduler, schedulerConfigFromEnv, type Job, type Scheduler } from "../scheduler.ts";
-import { askPendingCategoryRequests, handleCategoryButton } from "../categoryButtons.ts";
+import { askCategory, askPendingCategoryRequests, handleCategoryButton } from "../categoryButtons.ts";
+import { createEmailFirst, emailFirstConfigFromEnv, releaseWaitingHolds, type AskEventCategory, type EmailFirst } from "../emailFirst.ts";
 import { askPendingTopUpQuestions } from "../topupQuestions.ts";
 import { routeIncomingMessage, type QueryHandlerOptions } from "../spendingQuery.ts";
 import { createSmsApp } from "./app.ts";
@@ -53,13 +54,27 @@ async function shortcutUrls(port: number): Promise<string[]> {
 // 최근 며칠을 다시 훑는다. 이미 저장한 메일은 ID만 보고 넘기므로 겹쳐도 싸다. 더 오래 꺼져 있었다면 pnpm gmail:sync --days 14
 const SCHEDULED_GMAIL_DAYS = 3;
 
+// Gmail 수집 하나. 정기 수집과 이메일 우선 즉시 수집(Task 17)이 같은 runner를 써서 동시에 돌지 않는다. Gmail 설정이 없으면 null
+function createServerGmailSync(db: DatabaseSync, processor: Processor): (() => Promise<GmailSyncResult>) | null {
+  let gmail: GmailConfig;
+  try {
+    gmail = readGmailConfig();
+  } catch {
+    return null;
+  }
+  return createGmailSyncRunner(() =>
+    syncGmailOrders(db, { fetch: (options) => fetchOrderEmails(gmail, options), days: SCHEDULED_GMAIL_DAYS, enqueue: processor.enqueue }),
+  );
+}
+
 // Gmail 수집과 일간 리포트 자동 실행. 꺼져 있으면 null
 // 분석은 문자와 같은 processor 대기열 하나로 한 건씩 돌아, 같은 원본을 두 번 분석하지 않는다
-function startServerScheduler({ db, processor, messenger, ollama }: {
+function startServerScheduler({ db, processor, messenger, ollama, syncGmail }: {
   db: DatabaseSync;
   processor: Processor;
   messenger: Messenger;
   ollama: ReturnType<typeof ollamaOptionsFromEnv>;
+  syncGmail: (() => Promise<GmailSyncResult>) | null;
 }): Scheduler | null {
   const config = schedulerConfigFromEnv();
   if (!config.enabled) {
@@ -71,24 +86,14 @@ function startServerScheduler({ db, processor, messenger, ollama }: {
 
   const jobs: Job[] = [];
   if (config.gmailSyncCron) {
-    let gmail: GmailConfig | null = null;
-    try {
-      gmail = readGmailConfig();
-    } catch {
-      console.log("Gmail 설정이 없어 자동 수집을 끕니다. docs/gmail-setup.md");
-    }
-    if (gmail) {
-      const gmailConfig = gmail;
+    if (!syncGmail) console.log("Gmail 설정이 없어 자동 수집을 끕니다. docs/gmail-setup.md");
+    else {
       jobs.push({
         name: "Gmail 수집",
         cron: config.gmailSyncCron,
         run: async () => {
           try {
-            const result = await syncGmailOrders(db, {
-              fetch: (options) => fetchOrderEmails(gmailConfig, options),
-              days: SCHEDULED_GMAIL_DAYS,
-              enqueue: processor.enqueue,
-            });
+            const result = await syncGmail();
             if (result.saved > 0) console.log(`[자동] Gmail 새 주문 메일 ${result.saved}건 (중복 ${result.duplicates}), 분석 ${result.queued.length}건`);
           } catch (error) {
             // 인증 만료(테스트 모드 약 7일)는 재인증 안내를 보여 준다. 다음 실행에서 또 시도한다
@@ -210,7 +215,24 @@ export async function startSmsServer(): Promise<void> {
   const askCategories = buttonsEnabledFromEnv() && replyReceiverConfigFromEnv().allowedUserIds.size > 0 && hasValidDiscordConfig(discord);
   if (buttonsEnabledFromEnv() && !askCategories) console.log("DISCORD_ALLOWED_USER_IDS 또는 디스코드 설정이 없어 분류 버튼을 끕니다. docs/discord-setup.md 9장");
   const processor = createProcessor(db, { extract: (source) => extractWithOllama(source, ollama), model: ollama.model, config, messenger, askCategories });
-  const app = createSmsApp({ token, store: createSqliteSmsStore(db, config), onSaved: (id) => void processor.enqueue(id) });
+  const syncGmail = createServerGmailSync(db, processor);
+  const askEventCategory: AskEventCategory | undefined = askCategories ? (id) => askCategory(db, messenger, { kind: "event", id }) : undefined;
+  // 쿠팡·네이버페이 이메일 우선 처리 (Task 17). Gmail로 메일을 받아야 의미가 있어 Gmail 설정이 없으면 끈다
+  const emailFirstConfig = emailFirstConfigFromEnv();
+  let emailFirst: EmailFirst | null = null;
+  if (emailFirstConfig.enabled && !syncGmail) console.log("Gmail 설정이 없어 이메일 우선 처리(EMAIL_FIRST_ENABLED)를 끕니다. docs/gmail-setup.md");
+  else if (emailFirstConfig.enabled && syncGmail) {
+    emailFirst = createEmailFirst(db, { holdMinutes: emailFirstConfig.holdMinutes, syncGmail, askCategory: askEventCategory });
+  }
+  const app = createSmsApp({
+    token,
+    store: createSqliteSmsStore(db, config),
+    // 유예 행을 분석 대기열보다 먼저 만든다. 분석이 끝났을 때 이 문자가 유예 중인지 알 수 있게
+    onSaved: (id) => {
+      emailFirst?.onSmsSaved(id);
+      void processor.enqueue(id);
+    },
+  });
 
   const server = app.listen(port, host);
   await new Promise<void>((resolve, reject) => {
@@ -232,15 +254,21 @@ export async function startSmsServer(): Promise<void> {
     .then(() => askPendingTopUpQuestions(db, messenger))
     // 못 보낸 분류 요청만 다시 보낸다. 기능 이전에 저장된 미분류 결제는 pnpm classify:ask --all로만 묻는다(한꺼번에 쏟아지지 않게)
     .then(() => (askCategories ? askPendingCategoryRequests(db, messenger) : undefined))
+    // 이메일 우선 처리를 끄고 서버를 켰으면 남은 유예를 풀어 지금 규칙으로 묻는다 (기한을 처리할 곳이 없어서)
+    .then(() => (emailFirst ? undefined : releaseWaitingHolds(db, askEventCategory)))
     .catch((error: unknown) => console.error(`충전 질문·분류 요청 오류 ${(error as Error).name}`));
 
   // 포트를 잡은 뒤에 켠다. 서버가 이미 떠 있으면 위 listen에서 실패하므로 스케줄러가 두 벌 돌지 않는다
-  const scheduler = startServerScheduler({ db, processor, messenger, ollama });
+  const scheduler = startServerScheduler({ db, processor, messenger, ollama, syncGmail });
+  // 꺼져 있던 동안 지난 Gmail 확인·유예 기한을 바로 처리하고, 그 뒤 30초마다 확인한다
+  emailFirst?.start();
+  if (emailFirst) console.log(`이메일 우선 처리 켜짐: 쿠팡·네이버페이 문자에 Gmail 즉시 확인, 쿠팡 결제 분류 요청 최대 ${emailFirstConfig.holdMinutes}분 유예`);
   const receiver = startReplyReceiver({ db, messenger, discord, ollama, askCategories });
   const buttons = askCategories ? startButtonReceiver({ db, discord }) : null;
 
   process.once("SIGINT", () => {
     void scheduler?.stop();
+    emailFirst?.stop();
     server.close();
     void Promise.all([receiver?.close(), buttons?.close(), messenger.close()]).finally(() => {
       db.close();

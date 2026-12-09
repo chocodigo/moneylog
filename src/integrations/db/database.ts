@@ -258,6 +258,25 @@ CREATE TABLE IF NOT EXISTS gmail_sync_status (
   consecutive_failures INTEGER NOT NULL DEFAULT 0,
   updated_at           TEXT NOT NULL
 );
+
+-- 쿠팡·네이버페이 이메일 우선 처리 (Task 17, PRD 7.3). 대상 문자 원본당 한 행. 기존 테이블은 바꾸지 않는다
+-- category_requests에 '유예' 상태를 넣으면 CHECK 때문에 테이블을 다시 만들어야 해서 따로 둔다. 유예 중인 문자에는 분류 요청 행을 만들지 않는다
+CREATE TABLE IF NOT EXISTS email_first_holds (
+  raw_input_id TEXT PRIMARY KEY REFERENCES raw_inputs(id),
+  kind         TEXT NOT NULL CHECK (kind IN ('coupang', 'naverpay')),
+  -- 문자 수신 시각. Gmail 재확인(0·1·5분)과 유예 기한의 기준
+  received_at  TEXT NOT NULL,
+  -- 이 시각 전에는 이 문자로 분류를 묻지 않는다. 네이버페이는 received_at과 같다(유예 없음)
+  hold_until   TEXT NOT NULL,
+  -- 끝낸 Gmail 확인 횟수. DB에 있어서 서버를 다시 켜도 남은 확인만 한다
+  gmail_checks INTEGER NOT NULL DEFAULT 0,
+  -- waiting: 기한이 지나면 분류 요청 여부를 정함, done: 정함
+  status       TEXT NOT NULL CHECK (status IN ('waiting', 'done')),
+  -- 정한 결과 (asked, skip 사유, not_processed). 금액·가맹점은 넣지 않는다
+  outcome      TEXT,
+  created_at   TEXT NOT NULL,
+  resolved_at  TEXT
+);
 `;
 
 export function openDatabase(path: string = DEFAULT_DATABASE_PATH): DatabaseSync {

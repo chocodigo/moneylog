@@ -17,11 +17,21 @@ import {
 } from "../../core/duplicates.ts";
 import type { EmailMessage } from "../../core/email.ts";
 import type { ReplyPayment } from "../../core/reply.ts";
-import type { ReplyCandidate, ReportCandidate, ReportEvent } from "../../core/report.ts";
+import { planDuplicateAdjustment, type ReplyCandidate, type ReportCandidate, type ReportEvent } from "../../core/report.ts";
 import type { SmsRecord } from "../../core/sms.ts";
 import type { IncomingMessage } from "../../core/messenger.ts";
 import type { Category, EventType, SpendingRecord, SpendingScope, SpendingSource } from "../../core/spending.ts";
-import type { CategoryTarget, ParsedButton, TargetKind } from "../../core/classification.ts";
+import {
+  decideCategoryQuestion,
+  linkedPairs,
+  pairedCategory,
+  type CategoryTarget,
+  type ParsedButton,
+  type QuestionDecision,
+  type QuestionSide,
+  type TargetKind,
+} from "../../core/classification.ts";
+import { emailFirstKind, isNaverPayEmail, type EmailFirstKind } from "../../core/emailFirst.ts";
 import type { CollectionStats, GmailStatusView, RecentInput } from "../../core/query.ts";
 import { DEFAULT_USER_ID, transaction } from "./database.ts";
 
@@ -455,16 +465,136 @@ export function ensureCategoryRequest(db: DatabaseSync, { kind, id }: CategoryTa
   return Number(result.changes) === 1;
 }
 
-// 기능 이전에 저장된 미분류 결제까지 요청 행을 만든다. 수동 명령(pnpm classify:ask --all)에서만 쓴다
-export function createMissingCategoryRequests(db: DatabaseSync): number {
-  const now = new Date().toISOString();
-  const events = db
-    .prepare(`INSERT OR IGNORE INTO category_requests (target_kind, target_id, status, created_at) SELECT 'event', s.id, 'pending', ? FROM spending_events s WHERE ${needsCategory("event", "s.id")}`)
-    .run(now);
-  const replies = db
-    .prepare(`INSERT OR IGNORE INTO category_requests (target_kind, target_id, status, created_at) SELECT 'reply', s.id, 'pending', ? FROM reply_payments s WHERE ${needsCategory("reply", "s.id")}`)
-    .run(now);
-  return Number(events.changes) + Number(replies.changes);
+// 요청 행이 없는 미분류 결제 (기능 이전에 저장된 것 등). 수동 명령(pnpm classify:ask --all)에서만 쓴다
+// 행은 여기서 만들지 않는다. 같은 결제로 보이는 메일·문자 쌍은 한쪽에만 묻도록 askCategory가 고른 쪽에만 만든다 (Task 17)
+export function listMissingCategoryTargets(db: DatabaseSync): CategoryTargetRef[] {
+  const missing = (kind: TargetKind, table: string) =>
+    (db
+      .prepare(
+        `SELECT s.id FROM ${table} s WHERE ${needsCategory(kind, "s.id")}
+         AND NOT EXISTS (SELECT 1 FROM category_requests r WHERE r.target_kind = '${kind}' AND r.target_id = s.id) ORDER BY s.id`,
+      )
+      .all() as Row[]).map((row) => ({ kind, id: Number(row.id) }));
+  return [...missing("event", "spending_events"), ...missing("reply", "reply_payments")];
+}
+
+// ── 같은 결제로 보이는 메일·문자 쌍 (Task 17, PRD 7.3) ──
+
+// 지금 일대일 높음 쌍인 이벤트 → 짝, 남기는 쪽. 리포트의 중복 조정(planDuplicateAdjustment)과 같은 계산이다
+// 후보 전체와 답장 후보로 매번 계산하고 저장하지 않는다. 재처리·재계산으로 쌍이 풀리면 바로 각자 따로 보인다
+export function listLinkedPairs(db: DatabaseSync): Map<number, { partnerId: number; keptId: number }> {
+  const touchedByReplies = new Set(listReplyCandidates(db).map((c) => c.eventId));
+  return linkedPairs(planDuplicateAdjustment(listReportCandidates(db), touchedByReplies));
+}
+
+function questionSide(db: DatabaseSync, id: number, now: Date): QuestionSide | null {
+  const row = db
+    .prepare(
+      `SELECT e.id, CASE WHEN e.classification = '미분류' THEN NULL ELSE e.category END AS ai_category, o.category AS user_category,
+         q.status AS request_status,
+         EXISTS (SELECT 1 FROM email_first_holds h WHERE h.raw_input_id = e.raw_input_id AND h.status = 'waiting' AND h.hold_until > ?) AS held
+       FROM spending_events e
+       LEFT JOIN category_overrides o ON o.target_kind = 'event' AND o.target_id = e.id
+       LEFT JOIN category_requests q ON q.target_kind = 'event' AND q.target_id = e.id
+       WHERE e.id = ? AND e.event_type = 'PAYMENT'`,
+    )
+    .get(now.toISOString(), id) as Row | undefined;
+  if (!row) return null;
+  return {
+    id,
+    aiCategory: (row.ai_category as string | null) ?? null,
+    userCategory: (row.user_category as string | null) ?? null,
+    request: (row.request_status as QuestionSide["request"]) ?? null,
+    held: Number(row.held) === 1,
+  };
+}
+
+// 메일·문자 결제 하나의 분류를 지금 누구에게 물을지 (core/classification.ts decideCategoryQuestion). 읽기만 한다
+// 결제가 아니면 null. 저장된 짝이 결제가 아니게 됐으면(재처리) 쌍이 아닌 것으로 본다
+export function decideEventQuestion(db: DatabaseSync, eventId: number, now: Date = new Date()): QuestionDecision | null {
+  const self = questionSide(db, eventId, now);
+  if (!self) return null;
+  const link = listLinkedPairs(db).get(eventId);
+  const partner = link ? questionSide(db, link.partnerId, now) : null;
+  return decideCategoryQuestion(self, link && partner ? { partner, keptId: link.keptId } : null);
+}
+
+// ── 이메일 우선 유예 (Task 17, PRD 7.3) ──
+
+export interface EmailFirstHold {
+  rawInputId: string;
+  kind: EmailFirstKind;
+  receivedAt: string;
+  holdUntil: string;
+  gmailChecks: number;
+  status: "waiting" | "done";
+}
+
+function toHold(row: Row): EmailFirstHold {
+  return {
+    rawInputId: row.raw_input_id as string,
+    kind: row.kind as EmailFirstKind,
+    receivedAt: row.received_at as string,
+    holdUntil: row.hold_until as string,
+    gmailChecks: Number(row.gmail_checks),
+    status: row.status as EmailFirstHold["status"],
+  };
+}
+
+// 문자 원본당 한 행. 같은 원본으로 여러 번 불려도(재시작, 재처리) 처음 행이 그대로다
+export function createHold(db: DatabaseSync, hold: Omit<EmailFirstHold, "gmailChecks" | "status">): boolean {
+  const result = db
+    .prepare(
+      `INSERT OR IGNORE INTO email_first_holds (raw_input_id, kind, received_at, hold_until, gmail_checks, status, outcome, created_at, resolved_at)
+       VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+    )
+    .run(
+      hold.rawInputId,
+      hold.kind,
+      hold.receivedAt,
+      hold.holdUntil,
+      // 네이버페이는 분류를 묻지 않아 정할 것이 없다. Gmail 확인만 한다
+      hold.kind === "naverpay" ? "done" : "waiting",
+      hold.kind === "naverpay" ? "naverpay" : null,
+      new Date().toISOString(),
+      hold.kind === "naverpay" ? new Date().toISOString() : null,
+    );
+  return Number(result.changes) === 1;
+}
+
+export function getHold(db: DatabaseSync, rawInputId: string): (EmailFirstHold & { outcome: string | null }) | null {
+  const row = db.prepare("SELECT * FROM email_first_holds WHERE raw_input_id = ?").get(rawInputId) as Row | undefined;
+  return row ? { ...toHold(row), outcome: (row.outcome as string | null) ?? null } : null;
+}
+
+// Gmail 확인이 남은 행. checksByKind: 종류별 전체 확인 횟수. 몇 번째 확인이 때가 됐는지는 호출하는 쪽이 시각으로 정한다(dueGmailChecks)
+export function listHoldsWithGmailChecks(db: DatabaseSync, checksByKind: Record<EmailFirstKind, number>): EmailFirstHold[] {
+  return (db
+    .prepare("SELECT * FROM email_first_holds WHERE gmail_checks < CASE kind WHEN 'coupang' THEN ? ELSE ? END ORDER BY received_at")
+    .all(checksByKind.coupang, checksByKind.naverpay) as Row[]).map(toHold);
+}
+
+export function markGmailChecks(db: DatabaseSync, rawInputId: string, checks: number): void {
+  db.prepare("UPDATE email_first_holds SET gmail_checks = MAX(gmail_checks, ?) WHERE raw_input_id = ?").run(checks, rawInputId);
+}
+
+// 기한이 지났는데 아직 정하지 않은 유예와, 그 문자의 이벤트(분석 전이면 null). now가 null이면 기한과 상관없이 전부
+export function listExpiredHolds(db: DatabaseSync, now: Date | null): { hold: EmailFirstHold; eventId: number | null }[] {
+  const rows = db
+    .prepare(
+      `SELECT h.*, e.id AS event_id FROM email_first_holds h LEFT JOIN spending_events e ON e.raw_input_id = h.raw_input_id
+       WHERE h.status = 'waiting' AND (? IS NULL OR h.hold_until <= ?) ORDER BY h.hold_until`,
+    )
+    .all(now?.toISOString() ?? null, now?.toISOString() ?? null) as Row[];
+  return rows.map((row) => ({ hold: toHold(row), eventId: row.event_id === null ? null : Number(row.event_id) }));
+}
+
+export function finishHold(db: DatabaseSync, rawInputId: string, outcome: string): void {
+  db.prepare("UPDATE email_first_holds SET status = 'done', outcome = ?, resolved_at = ? WHERE raw_input_id = ? AND status = 'waiting'").run(
+    outcome,
+    new Date().toISOString(),
+    rawInputId,
+  );
 }
 
 const REQUEST_STILL_NEEDED = `((target_kind = 'event' AND ${needsCategory("event", "category_requests.target_id")})
@@ -702,9 +832,9 @@ function listSpendingReportEvents(db: DatabaseSync, from: string, to: string): R
   const rows = db
     .prepare(
       `SELECT * FROM (
-         SELECT e.*, q.status AS question_status,
-           -- 사용자가 버튼으로 고른 카테고리(Task 10)가 AI 분류보다 먼저다
-           COALESCE(o.category, e.category) AS effective_category,
+         SELECT e.*, q.status AS question_status, r.text AS raw_text,
+           -- 사용자가 버튼으로 고른 카테고리(Task 10)가 AI 분류보다 먼저다. 같은 결제로 보이는 쌍의 공유는 아래에서 한다
+           o.category AS user_category,
            COALESCE(${KST_DATE("e.approved_at")}, ${KST_DATE("e.ordered_at")}) AS paid_date,
            COALESCE(${KST_TIME("e.approved_at")}, ${KST_TIME("e.ordered_at")}) AS paid_time,
            CASE WHEN e.approved_at IS NOT NULL THEN '결제' WHEN e.ordered_at IS NOT NULL THEN '주문' END AS paid_date_basis,
@@ -718,8 +848,19 @@ function listSpendingReportEvents(db: DatabaseSync, from: string, to: string): R
        ORDER BY paid_date, paid_time, id`,
     )
     .all(from, to, from, to) as Row[];
+  // 일대일 높음 쌍은 상대가 고른 카테고리를 함께 쓴다(Task 17). 상대 AI 분류는 쓰지 않고, 저장하지 않고 조회할 때만 합친다
+  // 짝은 날짜 범위 밖(자정 넘김)일 수 있어 번호로 따로 읽는다
+  const pairs = listLinkedPairs(db);
+  const userCategoryOf = db.prepare("SELECT category FROM category_overrides WHERE target_kind = 'event' AND target_id = ?");
+  const partnerUser = (id: number): string | null => {
+    const link = pairs.get(id);
+    return link ? (((userCategoryOf.get(link.partnerId) as Row | undefined)?.category as string | null | undefined) ?? null) : null;
+  };
   return rows.map((row) => {
     const detail = JSON.parse(row.detail as string) as SpendingRecord;
+    const id = Number(row.id);
+    const own = { user: (row.user_category as string | null) ?? null, ai: (row.category as string | null) ?? null };
+    const related = row.source === "sms" && row.event_type === "UNKNOWN" ? relatedNaverPayEmails(db, row) : [];
     return {
       id: Number(row.id),
       source: row.source as ReportEvent["source"],
@@ -728,7 +869,7 @@ function listSpendingReportEvents(db: DatabaseSync, from: string, to: string): R
       items: detail.items.map((item) => item.name),
       amount: row.amount === null ? null : Number(row.amount),
       llmAmount: row.llm_amount === null ? null : Number(row.llm_amount),
-      category: (row.effective_category as string | null) ?? null,
+      category: pairedCategory(own, partnerUser(id)),
       countsTowardTotal: row.counts_toward_total === 1,
       paidDate: (row.paid_date as string | null) ?? null,
       paidTime: (row.paid_time as string | null) ?? null,
@@ -736,8 +877,23 @@ function listSpendingReportEvents(db: DatabaseSync, from: string, to: string): R
       receivedDate: row.received_date as string,
       reasons: detail.unconfirmedReasons,
       topUpQuestion: (row.question_status as string | null) ?? null,
+      ...(related.length > 0 ? { relatedEmails: related } : {}),
     };
   });
+}
+
+// 네이버페이 출금 문자(UNKNOWN)와 같은 결제일·같은 금액의 네이버페이 결제 메일 (Task 17, 2026-12-09 사용자 결정)
+// "관련 가능성" 표시만 한다. 연결·확정·중복 차감은 하지 않고 UNKNOWN·합계 제외는 그대로다. 여럿이면 하나를 고르지 않는다
+function relatedNaverPayEmails(db: DatabaseSync, sms: Row): number[] {
+  if (sms.amount === null || sms.paid_date === null || emailFirstKind(sms.raw_text as string) !== "naverpay") return [];
+  const rows = db
+    .prepare(
+      `SELECT e.id, r.text FROM spending_events e JOIN raw_inputs r ON r.id = e.raw_input_id
+       WHERE e.source = 'email' AND e.event_type = 'PAYMENT' AND e.user_id = ? AND e.amount = ?
+       AND COALESCE(${KST_DATE("e.approved_at")}, ${KST_DATE("e.ordered_at")}) = ? ORDER BY e.id`,
+    )
+    .all(sms.user_id as string, Number(sms.amount), sms.paid_date as string) as Row[];
+  return rows.filter((row) => isNaverPayEmail(row.text as string)).map((row) => Number(row.id));
 }
 
 // 답장 결제. 결제일은 사용자가 말한 날짜뿐이고 시각은 없다. 결제일이 없으면 답장을 받은 날 리포트에 "결제일 미확인"으로 나온다

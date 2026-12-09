@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { extractAmountCandidates } from "./amount.ts";
 import { normalizeMerchant } from "./duplicates.ts";
+import { relatedEmailNote } from "./emailFirst.ts";
 import { normalizeKoreanAmounts } from "./reply.ts";
 import {
   aiAmount,
@@ -412,7 +413,7 @@ export function formatReviewAnswer(p: Period, r: ReviewItems): string {
     ]);
   }
   if (r.unknowns.length > 0) {
-    sections.push([`판별 불가(UNKNOWN) ${r.unknowns.length}건 (합계 제외)`, r.unknowns.map((e) => `- ${when(e)} ${merchantOf(e)} ${aiAmount(e)} #${e.id}`)]);
+    sections.push([`판별 불가(UNKNOWN) ${r.unknowns.length}건 (합계 제외)`, r.unknowns.map((e) => `- ${when(e)} ${merchantOf(e)} ${aiAmount(e)} #${e.id}${relatedEmailNote(e.relatedEmails ?? [])}`)]);
   }
   if (r.topUps.length > 0) {
     sections.push([

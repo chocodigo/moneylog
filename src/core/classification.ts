@@ -124,3 +124,59 @@ export const SAVE_FAILED_TEXT = "저장하지 못했어요. 분류는 바뀌지 
 export function alreadyChosenText(field: "category" | "scope", value: string): string {
   return `이미 ${field === "category" ? "카테고리" : "지출 구분"}가 '${value}'(으)로 저장돼 있어요. 바꾸지 않았어요.`;
 }
+
+// ── 같은 결제로 보이는 메일·문자 쌍의 분류 질문 (Task 17, 2026-12-09 사용자 결정, PRD 7.3) ──
+// 쌍은 리포트가 잠정 한 번만 세는 일대일 높음 쌍(planDuplicateAdjustment)과 같다. 낮음·다대다는 쌍이 아니라 각자 따로 묻는다
+// 높음 후보는 확정된 중복이 아니므로 상대 값을 어디에도 저장하지 않는다. 쌍이 풀리면 각자 자기 값으로 돌아간다
+
+// 뺄 이벤트 → 남기는 이벤트(planDuplicateAdjustment 결과)에서 이벤트별 짝과 남기는 쪽
+export function linkedPairs(deducted: ReadonlyMap<number, number>): Map<number, { partnerId: number; keptId: number }> {
+  const pairs = new Map<number, { partnerId: number; keptId: number }>();
+  for (const [dropped, kept] of deducted) {
+    // 답장 결제(음수 번호)는 메일·문자 후보에 들어가지 않지만 혹시 섞여도 쌍으로 보지 않는다
+    if (dropped < 0 || kept < 0) continue;
+    pairs.set(dropped, { partnerId: kept, keptId: kept });
+    pairs.set(kept, { partnerId: dropped, keptId: kept });
+  }
+  return pairs;
+}
+
+// 쌍에서 보여 줄 카테고리: 내 선택 → 상대 선택 → 내 AI 분류. 사용자 선택만 쌍에 공유한다
+// 상대의 AI 분류는 가져오지 않는다. 쿠팡(주) 메일의 AI 분류가 쿠팡이츠 문자의 식비를 덮지 않게 (2026-12-09 사용자 결정)
+export function pairedCategory(own: { user: string | null; ai: string | null }, partnerUser: string | null): string | null {
+  return own.user ?? partnerUser ?? own.ai;
+}
+
+export interface QuestionSide {
+  id: number;
+  // AI가 정한 카테고리. 미분류면 null
+  aiCategory: string | null;
+  userCategory: string | null;
+  // 이 결제의 분류 요청 상태. 요청이 없으면 null
+  request: "pending" | "sending" | "sent" | "failed" | "uncertain" | null;
+  // 이메일 우선 유예 중인 문자(PRD 7.3). 유예가 끝나야 이 결제로 묻는다
+  held: boolean;
+}
+
+export type QuestionSkip = "user_chosen" | "classified" | "held" | "partner_asked" | "partner_held";
+export type QuestionDecision = { ask: number } | { skip: QuestionSkip };
+
+// 이 결제의 분류를 지금 누구에게 물을지. 같은 결제에는 같은 질문을 한 번만 한다
+// - 쌍이 아니면 지금처럼 자기 자신(AI 분류가 없을 때)
+// - 쌍이면 남기는 쪽(보통 메일, 쿠팡 ↔ 쿠팡이츠는 쿠팡이츠 문자)에만 묻는다. 어느 쪽이든 사용자가 골랐거나, 남기는 쪽이 AI로 분류됐거나,
+//   상대에게 이미 물었으면 묻지 않는다. 상대 요청이 아직 안 나간 상태(pending·failed)면 상대가 남기는 쪽일 때만 물은 것으로 본다
+//   (예전 데이터에 양쪽 요청이 다 있어도 하나는 나가게)
+export function decideCategoryQuestion(self: QuestionSide, pair: { partner: QuestionSide; keptId: number } | null): QuestionDecision {
+  if (self.userCategory) return { skip: "user_chosen" };
+  if (self.held) return { skip: "held" };
+  if (!pair) return self.aiCategory ? { skip: "classified" } : { ask: self.id };
+  const { partner } = pair;
+  const kept = pair.keptId === self.id ? self : partner;
+  if (partner.userCategory) return { skip: "user_chosen" };
+  if (kept.aiCategory) return { skip: "classified" };
+  const delivered = partner.request === "sent" || partner.request === "sending" || partner.request === "uncertain";
+  if (delivered || (partner.request !== null && kept === partner)) return { skip: "partner_asked" };
+  if (kept === self) return { ask: self.id };
+  if (partner.held) return { skip: "partner_held" };
+  return { ask: partner.id };
+}
