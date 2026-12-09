@@ -8,12 +8,15 @@ export interface ReplyReceiverConfig {
   enabled: boolean;
   // 답장을 처리할 디스코드 사용자 ID. 비어 있으면 아무 답장도 처리하지 않는다
   allowedUserIds: Set<string>;
+  // 충전 답장이 아닌 메시지를 소비 조회로 처리 (Task 16). 기본 꺼짐. 답장 수신이 켜져 있어야 동작한다
+  queryEnabled: boolean;
 }
 
 export function replyReceiverConfigFromEnv(): ReplyReceiverConfig {
   loadEnv();
   return {
     enabled: process.env.DISCORD_REPLY_ENABLED === "true",
+    queryEnabled: process.env.DISCORD_QUERY_ENABLED === "true",
     allowedUserIds: new Set(
       (process.env.DISCORD_ALLOWED_USER_IDS ?? "")
         .split(",")

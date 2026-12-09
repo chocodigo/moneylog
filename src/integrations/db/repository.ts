@@ -2,12 +2,14 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import {
   comparableDate,
+  comparableMerchants,
   comparableTime,
   DATE_ONLY_GAP,
   DEFAULT_DUPLICATE_CONFIG,
   findDuplicateCandidates,
   inputFingerprint,
   isReplyDuplicateCandidate,
+  keptSide,
   normalizeMerchant,
   type DuplicateCandidate,
   type DuplicateCheckEvent,
@@ -20,6 +22,7 @@ import type { SmsRecord } from "../../core/sms.ts";
 import type { IncomingMessage } from "../../core/messenger.ts";
 import type { Category, EventType, SpendingRecord, SpendingScope, SpendingSource } from "../../core/spending.ts";
 import type { CategoryTarget, ParsedButton, TargetKind } from "../../core/classification.ts";
+import type { CollectionStats, GmailStatusView, RecentInput } from "../../core/query.ts";
 import { DEFAULT_USER_ID, transaction } from "./database.ts";
 
 export type RawStatus = "pending" | "processing" | "processed" | "failed" | "duplicate";
@@ -177,6 +180,13 @@ function toCheckEvent(row: Row): DuplicateCheckEvent {
   };
 }
 
+function insertCandidate(db: DatabaseSync, c: DuplicateCandidate): void {
+  db.prepare(
+    `INSERT OR REPLACE INTO duplicate_candidates (email_event_id, sms_event_id, likelihood, time_gap_seconds, email_time_kind,
+       sms_time_kind, amount, merchant_normalized, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(c.emailEventId, c.smsEventId, c.likelihood, c.timeGapSeconds, c.emailTimeKind, c.smsTimeKind, c.amount, c.merchantNormalized, new Date().toISOString());
+}
+
 // 추출 결과를 저장하고 메일·문자 중복 후보를 다시 계산한다. 원본 상태도 같은 트랜잭션에서 바꾼다
 export function saveProcessed(
   db: DatabaseSync,
@@ -230,23 +240,19 @@ export function saveProcessed(
     db.prepare("DELETE FROM duplicate_candidates WHERE email_event_id = ? OR sms_event_id = ?").run(event.id, event.id);
     let candidates: DuplicateCandidate[] = [];
     if (event.amount !== null && event.merchantNormalized) {
+      // 같은 이름과 메일·문자 비교 예외 상대(쿠팡 ↔ 쿠팡이츠)까지 읽는다. 예외 쌍인지는 findDuplicateCandidates가 시각까지 보고 정한다
+      const names = comparableMerchants(event.merchantNormalized);
       const others = (
         db
           .prepare(
-            `SELECT * FROM spending_events WHERE user_id = ? AND event_type = 'PAYMENT' AND amount = ? AND merchant_normalized = ?
-             AND source <> ?`,
+            `SELECT * FROM spending_events WHERE user_id = ? AND event_type = 'PAYMENT' AND amount = ?
+             AND merchant_normalized IN (${names.map(() => "?").join(", ")}) AND source <> ?`,
           )
-          .all(event.userId, event.amount, event.merchantNormalized, event.source) as Row[]
+          .all(event.userId, event.amount, ...names, event.source) as Row[]
       ).map(toCheckEvent);
       candidates = findDuplicateCandidates(event, others, config);
     }
-    const insert = db.prepare(
-      `INSERT OR REPLACE INTO duplicate_candidates (email_event_id, sms_event_id, likelihood, time_gap_seconds, email_time_kind,
-         sms_time_kind, amount, merchant_normalized, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    );
-    for (const c of candidates) {
-      insert.run(c.emailEventId, c.smsEventId, c.likelihood, c.timeGapSeconds, c.emailTimeKind, c.smsTimeKind, c.amount, c.merchantNormalized, new Date().toISOString());
-    }
+    for (const c of candidates) insertCandidate(db, c);
     // 충전이면 사용처 질문을 같은 트랜잭션에서 예약한다. 충전은 저장됐는데 질문이 없는 상태가 생기지 않는다
     // 재처리하면 이미 있는 행이라 무시되어 질문이 두 번 생기지 않는다
     if (record.eventType === "TOP_UP") {
@@ -788,24 +794,85 @@ export function listReplyCandidates(db: DatabaseSync): ReplyCandidate[] {
 
 // 중복 후보 전체. 일대일인지 다대다인지는 전체를 봐야 알 수 있어 날짜로 거르지 않는다
 export function listReportCandidates(db: DatabaseSync): ReportCandidate[] {
-  const rows = db
-    .prepare(
-      `SELECT c.*, (em.counts_toward_total = 1 AND sm.counts_toward_total = 1) AS both_counted
-       FROM duplicate_candidates c
-       JOIN spending_events em ON em.id = c.email_event_id
-       JOIN spending_events sm ON sm.id = c.sms_event_id
-       ORDER BY c.email_event_id, c.sms_event_id`,
-    )
-    .all() as Row[];
-  return rows.map((row) => ({
+  const rows = db.prepare("SELECT * FROM duplicate_candidates ORDER BY email_event_id, sms_event_id").all() as Row[];
+  return toReportCandidates(db, rows.map(fromCandidateRow));
+}
+
+function fromCandidateRow(row: Row): DuplicateCandidate {
+  return {
     emailEventId: Number(row.email_event_id),
     smsEventId: Number(row.sms_event_id),
-    likelihood: row.likelihood as ReportCandidate["likelihood"],
+    likelihood: row.likelihood as DuplicateCandidate["likelihood"],
+    timeGapSeconds: Number(row.time_gap_seconds),
+    emailTimeKind: row.email_time_kind as DuplicateCandidate["emailTimeKind"],
+    smsTimeKind: row.sms_time_kind as DuplicateCandidate["smsTimeKind"],
     amount: Number(row.amount),
     merchantNormalized: row.merchant_normalized as string,
-    bothCounted: row.both_counted === 1,
-    dateOnly: Number(row.time_gap_seconds) === DATE_ONLY_GAP,
-  }));
+  };
+}
+
+// 저장된(또는 다시 계산한) 후보에 두 이벤트의 지금 상태를 붙인다: 둘 다 확정 소비인지, 일대일 높음이면 어느 쪽을 남길지
+function toReportCandidates(db: DatabaseSync, candidates: DuplicateCandidate[]): ReportCandidate[] {
+  const get = db.prepare("SELECT counts_toward_total, merchant_normalized FROM spending_events WHERE id = ?");
+  return candidates.flatMap((c) => {
+    const email = get.get(c.emailEventId) as Row | undefined;
+    const sms = get.get(c.smsEventId) as Row | undefined;
+    if (!email || !sms) return [];
+    return [{
+      emailEventId: c.emailEventId,
+      smsEventId: c.smsEventId,
+      likelihood: c.likelihood,
+      amount: c.amount,
+      merchantNormalized: c.merchantNormalized,
+      bothCounted: email.counts_toward_total === 1 && sms.counts_toward_total === 1,
+      dateOnly: c.timeGapSeconds === DATE_ONLY_GAP,
+      keep: keptSide((email.merchant_normalized as string | null) ?? null, (sms.merchant_normalized as string | null) ?? null),
+    }];
+  });
+}
+
+// 기존 데이터의 메일·문자 중복 후보를 지금 규칙으로 다시 계산한다 (2026-12-09, 쿠팡 ↔ 쿠팡이츠 예외 추가 때)
+// 후보는 이벤트를 저장할 때만 계산돼서, 규칙을 바꾸기 전에 저장한 이벤트는 다시 계산해야 반영된다. AI는 다시 부르지 않는다
+// plan은 읽기만 한다. 적용(applyDuplicateRecompute)은 사용자 승인 뒤에 따로 한다. 원본·이벤트는 건드리지 않고 후보 표만 바꾼다
+export interface DuplicateRecomputePlan {
+  added: DuplicateCandidate[];
+  removed: DuplicateCandidate[];
+  changed: { before: DuplicateCandidate; after: DuplicateCandidate }[];
+  // 적용 뒤 후보 전체 (리포트 미리보기용)
+  next: DuplicateCandidate[];
+}
+
+export function planDuplicateRecompute(db: DatabaseSync, config: DuplicateConfig = DEFAULT_DUPLICATE_CONFIG): DuplicateRecomputePlan {
+  const events = (db.prepare("SELECT * FROM spending_events WHERE event_type = 'PAYMENT' ORDER BY id").all() as Row[]).map(toCheckEvent);
+  const emails = events.filter((e) => e.source === "email");
+  const next = events.filter((e) => e.source === "sms").flatMap((sms) => findDuplicateCandidates(sms, emails, config));
+  const key = (c: DuplicateCandidate) => `${c.emailEventId}:${c.smsEventId}`;
+  const current = new Map((db.prepare("SELECT * FROM duplicate_candidates").all() as Row[]).map(fromCandidateRow).map((c) => [key(c), c]));
+  const nextKeys = new Set(next.map(key));
+  const fields = ["likelihood", "timeGapSeconds", "emailTimeKind", "smsTimeKind", "amount", "merchantNormalized"] as const;
+  const same = (a: DuplicateCandidate, b: DuplicateCandidate) => fields.every((f) => a[f] === b[f]);
+  return {
+    added: next.filter((c) => !current.has(key(c))),
+    removed: [...current.values()].filter((c) => !nextKeys.has(key(c))),
+    changed: next.flatMap((after) => {
+      const before = current.get(key(after));
+      return before && !same(before, after) ? [{ before, after }] : [];
+    }),
+    next,
+  };
+}
+
+export function reportCandidatesAfter(db: DatabaseSync, plan: DuplicateRecomputePlan): ReportCandidate[] {
+  return toReportCandidates(db, plan.next);
+}
+
+// 계획대로 후보 표만 고친다. 바뀌지 않은 후보 행은 그대로 둔다. 한 트랜잭션이라 중간에 실패하면 아무것도 바뀌지 않는다
+export function applyDuplicateRecompute(db: DatabaseSync, plan: DuplicateRecomputePlan): void {
+  transaction(db, () => {
+    const remove = db.prepare("DELETE FROM duplicate_candidates WHERE email_event_id = ? AND sms_event_id = ?");
+    for (const c of plan.removed) remove.run(c.emailEventId, c.smsEventId);
+    for (const c of [...plan.added, ...plan.changed.map((x) => x.after)]) insertCandidate(db, c);
+  });
 }
 
 interface Bucket {
@@ -901,4 +968,121 @@ export function summarize(db: DatabaseSync): SpendingSummary {
     raw,
     topUpQuestions,
   };
+}
+
+// 아래는 실시간 조회 (Task 16). 조회는 읽기만 하고, 쓰는 곳은 조회 처리 기록(query_messages)과 Gmail 수집 상태뿐이다
+
+export type QueryStatus = "processing" | "answered" | "not_understood" | "ai_failed" | "error";
+
+// 조회 메시지를 선점한다. 같은 메시지 번호가 이미 있으면(재전달) false라 다시 답하지 않는다. 본문은 저장하지 않는다
+export function claimQuery(db: DatabaseSync, message: IncomingMessage): boolean {
+  const result = db
+    .prepare(
+      `INSERT OR IGNORE INTO query_messages (message_id, channel_id, author_id, received_at, status, created_at)
+       VALUES (?, ?, ?, ?, 'processing', ?)`,
+    )
+    .run(message.id, message.channelId, message.authorId, message.receivedAt, new Date().toISOString());
+  return Number(result.changes) === 1;
+}
+
+export function finishQuery(
+  db: DatabaseSync,
+  messageId: string,
+  { status, method, intent, error }: { status: Exclude<QueryStatus, "processing">; method: "rule" | "ai" | null; intent: string | null; error: string | null },
+): void {
+  db.prepare("UPDATE query_messages SET status = ?, method = ?, intent = ?, last_error = ?, processed_at = ? WHERE message_id = ?").run(
+    status,
+    method,
+    intent,
+    error,
+    new Date().toISOString(),
+    messageId,
+  );
+}
+
+export function getQuery(db: DatabaseSync, messageId: string): { status: QueryStatus; method: string | null; intent: string | null; lastError: string | null } | null {
+  const row = db.prepare("SELECT * FROM query_messages WHERE message_id = ?").get(messageId) as Row | undefined;
+  if (!row) return null;
+  return {
+    status: row.status as QueryStatus,
+    method: (row.method as string | null) ?? null,
+    intent: (row.intent as string | null) ?? null,
+    lastError: (row.last_error as string | null) ?? null,
+  };
+}
+
+export type GmailSyncStatus = GmailStatusView;
+
+// 수집 한 번의 결과를 남긴다. 성공하면 연속 실패를 0으로, 실패하면 1 늘린다. 최근 오류 종류는 성공해도 지우지 않는다
+export function recordGmailSync(
+  db: DatabaseSync,
+  { attemptAt, outcome }: { attemptAt: string; outcome: { ok: true; saved: number } | { ok: false; errorKind: string } },
+): void {
+  const now = new Date().toISOString();
+  if (outcome.ok) {
+    db.prepare(
+      `INSERT INTO gmail_sync_status (id, last_attempt_at, last_success_at, last_saved_count, consecutive_failures, updated_at)
+       VALUES (1, ?, ?, ?, 0, ?)
+       ON CONFLICT (id) DO UPDATE SET last_attempt_at = excluded.last_attempt_at, last_success_at = excluded.last_success_at,
+         last_saved_count = excluded.last_saved_count, consecutive_failures = 0, updated_at = excluded.updated_at`,
+    ).run(attemptAt, now, outcome.saved, now);
+  } else {
+    db.prepare(
+      `INSERT INTO gmail_sync_status (id, last_attempt_at, last_error_kind, last_error_at, consecutive_failures, updated_at)
+       VALUES (1, ?, ?, ?, 1, ?)
+       ON CONFLICT (id) DO UPDATE SET last_attempt_at = excluded.last_attempt_at, last_error_kind = excluded.last_error_kind,
+         last_error_at = excluded.last_error_at, consecutive_failures = gmail_sync_status.consecutive_failures + 1, updated_at = excluded.updated_at`,
+    ).run(attemptAt, outcome.errorKind, now, now);
+  }
+}
+
+export function getGmailSyncStatus(db: DatabaseSync): GmailSyncStatus | null {
+  const row = db.prepare("SELECT * FROM gmail_sync_status WHERE id = 1").get() as Row | undefined;
+  if (!row) return null;
+  return {
+    lastAttemptAt: (row.last_attempt_at as string | null) ?? null,
+    lastSuccessAt: (row.last_success_at as string | null) ?? null,
+    lastSavedCount: row.last_saved_count === null ? null : Number(row.last_saved_count),
+    lastErrorKind: (row.last_error_kind as string | null) ?? null,
+    lastErrorAt: (row.last_error_at as string | null) ?? null,
+    consecutiveFailures: Number(row.consecutive_failures),
+  };
+}
+
+// 최근에 저장한 원본과 분석 결과. 원문(text, raw_mime)은 읽지 않는다
+export function listRecentInputs(db: DatabaseSync, limit: number): RecentInput[] {
+  const rows = db
+    .prepare(
+      `SELECT r.source, r.received_at, r.status, e.id AS event_id, e.event_type, e.merchant, e.amount, e.llm_amount, e.counts_toward_total,
+         COALESCE(o.category, e.category) AS category
+       FROM raw_inputs r
+       LEFT JOIN spending_events e ON e.raw_input_id = r.id
+       LEFT JOIN category_overrides o ON o.target_kind = 'event' AND o.target_id = e.id
+       ORDER BY r.created_at DESC, r.rowid DESC
+       LIMIT ?`,
+    )
+    .all(limit) as Row[];
+  return rows.map((row) => ({
+    source: row.source as RecentInput["source"],
+    receivedAt: row.received_at as string,
+    status: row.status as RawStatus,
+    eventId: row.event_id === null ? null : Number(row.event_id),
+    eventType: (row.event_type as EventType | null) ?? null,
+    merchant: (row.merchant as string | null) ?? null,
+    amount: row.amount === null ? null : Number(row.amount),
+    llmAmount: row.llm_amount === null ? null : Number(row.llm_amount),
+    countsTowardTotal: row.counts_toward_total === 1,
+    category: (row.category as string | null) ?? null,
+  }));
+}
+
+// 원본 상태별 건수와 출처별 마지막 수신 시각
+export function getCollectionStats(db: DatabaseSync): CollectionStats {
+  const raw = { pending: 0, processing: 0, processed: 0, failed: 0, duplicate: 0 } as Record<RawStatus, number>;
+  for (const row of db.prepare("SELECT status, COUNT(*) AS count FROM raw_inputs GROUP BY status").all() as Row[]) {
+    raw[row.status as RawStatus] = Number(row.count);
+  }
+  const last = (source: string) =>
+    ((db.prepare("SELECT MAX(received_at) AS at FROM raw_inputs WHERE source = ?").get(source) as Row).at as string | null) ?? null;
+  return { raw, lastSmsAt: last("sms"), lastEmailAt: last("email") };
 }

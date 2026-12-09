@@ -17,6 +17,7 @@
     "db:summary": "tsx src/integrations/db/cli.ts summary",
     "topup:ask": "tsx src/integrations/db/cli.ts ask",
     "classify:ask": "tsx src/integrations/db/cli.ts classify",
+    "db:duplicates": "tsx src/integrations/db/cli.ts duplicates",
     "report": "tsx src/integrations/report-cli.ts",
     "discord:send": "tsx src/integrations/discord/send-cli.ts"
   },

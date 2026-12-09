@@ -15,12 +15,12 @@ import { databasePathFromEnv, duplicateConfigFromEnv, loadEnv } from "../env.ts"
 import { fetchOrderEmails } from "../gmail/client.ts";
 import { GmailAuthError, readGmailConfig, type GmailConfig } from "../gmail/oauth.ts";
 import { syncGmailOrders } from "../gmail/sync.ts";
-import { extractWithOllama, generateText, interpretReplyWithOllama, ollamaOptionsFromEnv } from "../ollama/client.ts";
+import { extractWithOllama, generateText, interpretQueryWithOllama, interpretReplyWithOllama, ollamaOptionsFromEnv } from "../ollama/client.ts";
 import { createProcessor, type Processor } from "../processing.ts";
 import { REPORT_RETRY_CRON, startScheduler, schedulerConfigFromEnv, type Job, type Scheduler } from "../scheduler.ts";
 import { askPendingCategoryRequests, handleCategoryButton } from "../categoryButtons.ts";
 import { askPendingTopUpQuestions } from "../topupQuestions.ts";
-import { handleReply } from "../topupReplies.ts";
+import { routeIncomingMessage, type QueryHandlerOptions } from "../spendingQuery.ts";
 import { createSmsApp } from "./app.ts";
 import { createSqliteSmsStore, importLegacyInbox } from "./store.ts";
 
@@ -123,7 +123,20 @@ function startServerScheduler({ db, processor, messenger, ollama }: {
   return startScheduler(jobs);
 }
 
+// 수집 상태 조회(Task 16)에 보여 줄 이 서버의 자동 Gmail 수집 설정. startServerScheduler와 같은 조건이다
+function gmailSyncInfo(): QueryHandlerOptions["gmailSync"] {
+  const config = schedulerConfigFromEnv();
+  if (!config.enabled || !config.gmailSyncCron) return { enabled: false, cron: null };
+  try {
+    readGmailConfig();
+    return { enabled: true, cron: config.gmailSyncCron };
+  } catch {
+    return { enabled: false, cron: null };
+  }
+}
+
 // 충전 질문에 대한 사용자 답장 수신 (Task 9). DISCORD_REPLY_ENABLED=true이고 허용 사용자가 있을 때만 켠다
+// DISCORD_QUERY_ENABLED=true면 충전 질문에 단 답장이 아닌 메시지를 소비 조회(Task 16)로 처리한다. 같은 수신 연결·같은 순서 대기열을 쓴다
 // 수신 접속이 실패해도(인텐트 꺼짐 등) 서버, 문자 수집, 리포트·질문 발송은 그대로 돈다
 function startReplyReceiver({ db, messenger, discord, ollama, askCategories }: {
   db: DatabaseSync;
@@ -133,24 +146,31 @@ function startReplyReceiver({ db, messenger, discord, ollama, askCategories }: {
   askCategories: boolean;
 }): Receiver | null {
   const config = replyReceiverConfigFromEnv();
-  if (!config.enabled) return null;
+  if (!config.enabled) {
+    if (config.queryEnabled) console.log("소비 조회는 DISCORD_REPLY_ENABLED=true일 때만 동작합니다 (같은 수신 연결을 씀).");
+    return null;
+  }
   if (config.allowedUserIds.size === 0) {
     console.log("DISCORD_ALLOWED_USER_IDS가 비어 있어 답장 수신을 끕니다. docs/discord-setup.md");
     return null;
   }
   const access = { channelId: discord.channelId, allowedUserIds: config.allowedUserIds };
+  const reply = { access, interpret: (text: string) => interpretReplyWithOllama(text, ollama), messenger, askCategories };
+  const query: QueryHandlerOptions | null = config.queryEnabled
+    ? { access, interpret: (text) => interpretQueryWithOllama(text, ollama), messenger, gmailSync: gmailSyncInfo(), maxLength: DISCORD_MAX_LENGTH }
+    : null;
   let chain: Promise<void> = Promise.resolve();
   const receiver = createDiscordReceiver(discord, (message) => {
     // 답장은 받은 순서대로 한 건씩 처리한다. 종료로 DB가 닫힌 뒤 들어온 것은 처리하지 않는다(원본도 저장 안 됨)
     chain = chain
       .then(async () => {
-        if (db.isOpen) await handleReply(db, message, { access, interpret: (text) => interpretReplyWithOllama(text, ollama), messenger, askCategories });
+        if (db.isOpen) await routeIncomingMessage(db, message, { reply, query });
       })
       .catch((error: unknown) => console.error(`답장 처리 오류 ${(error as Error).name}`));
   });
   receiver
     .start()
-    .then(() => console.log(`디스코드 답장 수신 켜짐 (허용 사용자 ${config.allowedUserIds.size}명)`))
+    .then(() => console.log(`디스코드 답장 수신 켜짐 (허용 사용자 ${config.allowedUserIds.size}명, 소비 조회 ${query ? "켜짐" : "꺼짐"})`))
     .catch((error: unknown) => {
       const reason = (error as Error).message;
       const hint = reason === "disallowed_intents" ? " Developer Portal > Bot에서 Message Content Intent를 켜세요." : "";

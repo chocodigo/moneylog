@@ -28,6 +28,31 @@ export function normalizeMerchant(merchant: string | null): string | null {
   return name || null;
 }
 
+// 메일·문자 중복 비교에서만 쓰는 가맹점 예외 (2026-12-09 사용자 결정, PRD 7.2). 정규화(normalizeMerchant)는 바꾸지 않는다
+// 쿠팡이츠 주문의 결제 메일은 쿠팡페이가 "쿠팡(주)"로 보내서 문자 "쿠팡이츠"와 이름이 다르다 (실제 사례: 같은 금액, 승인 58초 차이)
+// [통합 이름, 실제 사용처] 쌍. 예외로 잡는 쌍은 양쪽 승인 시각이 높음 기준(5분) 이내일 때만이다. 낮음·날짜만 같음으로는 잡지 않는다
+const CROSS_MERCHANT_PAIRS: readonly (readonly [string, string])[] = [["쿠팡", "쿠팡이츠"]];
+
+function crossPair(a: string, b: string): readonly [string, string] | null {
+  return CROSS_MERCHANT_PAIRS.find(([general, specific]) => (a === general && b === specific) || (a === specific && b === general)) ?? null;
+}
+
+// 메일·문자 후보를 찾을 때 함께 볼 정규화 가맹점명 (자기 이름 + 예외 상대)
+export function comparableMerchants(merchantNormalized: string): string[] {
+  const partners = CROSS_MERCHANT_PAIRS.flatMap(([general, specific]) =>
+    merchantNormalized === general ? [specific] : merchantNormalized === specific ? [general] : [],
+  );
+  return [merchantNormalized, ...partners];
+}
+
+// 일대일 높음 쌍에서 남길 쪽. 보통은 상품 정보가 풍부한 메일이다 (PRD 9.1)
+// 예외 쌍(쿠팡 ↔ 쿠팡이츠)은 실제 사용처(쿠팡이츠) 쪽을 남긴다. 조정 뒤에도 가맹점·카테고리(식비)가 쿠팡이츠 결제로 남게
+export function keptSide(emailMerchant: string | null, smsMerchant: string | null): "email" | "sms" {
+  if (!emailMerchant || !smsMerchant || emailMerchant === smsMerchant) return "email";
+  const pair = crossPair(emailMerchant, smsMerchant);
+  return pair && smsMerchant === pair[1] ? "sms" : "email";
+}
+
 // 승인: 시:분까지 있는 결제(승인) 시각. 결제일·주문일: 날짜만 비교한 것 (2026-12-08 사용자 결정, PRD 7.2)
 export type ComparedTimeKind = "승인" | "결제일" | "주문일";
 
@@ -93,6 +118,7 @@ export function isReplyDuplicateCandidate(
 // 새 이벤트 하나와 기존 이벤트들을 비교해 메일·문자 중복 후보를 찾는다. 표시만 하고 지우거나 합치지 않는다
 // 양쪽 다 승인 시각이 있으면 시각 차이로 높음/낮음(5분/60분)을 나눈다
 // 한쪽이라도 날짜만 있으면(결제일·주문일) 같은 KST 날짜일 때 낮음으로만 표시한다. 날짜만으로는 높음(자동 차감)이 되지 않는다
+// 가맹점이 다르면 후보가 아니다. 예외(쿠팡 ↔ 쿠팡이츠)만 양쪽 승인 시각 5분 이내일 때 높음으로 잡고, 후보 가맹점은 실제 사용처로 적는다
 export function findDuplicateCandidates(
   event: DuplicateCheckEvent,
   others: DuplicateCheckEvent[],
@@ -102,9 +128,17 @@ export function findDuplicateCandidates(
   const candidates: DuplicateCandidate[] = [];
   for (const other of others) {
     if (other.id === event.id || other.source === event.source || other.userId !== event.userId) continue;
-    if (other.eventType !== "PAYMENT" || other.amount !== event.amount || other.merchantNormalized !== event.merchantNormalized) continue;
+    if (other.eventType !== "PAYMENT" || other.amount !== event.amount || !other.merchantNormalized) continue;
     const [email, sms] = event.source === "email" ? [event, other] : [other, event];
     const base = { emailEventId: email.id, smsEventId: sms.id, amount: event.amount, merchantNormalized: event.merchantNormalized };
+    if (other.merchantNormalized !== event.merchantNormalized) {
+      const pair = crossPair(event.merchantNormalized, other.merchantNormalized);
+      if (!pair || !event.time || !other.time) continue;
+      const gapSeconds = Math.abs(new Date(event.time.at).getTime() - new Date(other.time.at).getTime()) / 1000;
+      if (gapSeconds > config.highMinutes * 60) continue;
+      candidates.push({ ...base, merchantNormalized: pair[1], likelihood: "높음", timeGapSeconds: Math.round(gapSeconds), emailTimeKind: "승인", smsTimeKind: "승인" });
+      continue;
+    }
     if (event.time && other.time) {
       const gapSeconds = Math.abs(new Date(event.time.at).getTime() - new Date(other.time.at).getTime()) / 1000;
       if (gapSeconds > config.lowMinutes * 60) continue;

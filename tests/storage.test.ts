@@ -239,7 +239,10 @@ test("중복 후보 시간 기준: 5분 이내 높음, 60분 이내 낮음, 그 
   assert.equal(likelihood(ev(2, "sms", 0, { userId: "other" })), null, "다른 사용자");
   assert.equal(likelihood(ev(2, "sms", 0, { amount: 10001 })), null, "금액 다름");
   assert.equal(likelihood(ev(2, "sms", 0, { amount: null })), null, "미확인 금액은 비교하지 않는다");
-  assert.equal(likelihood(ev(2, "sms", 0, { merchantNormalized: "쿠팡이츠" })), null);
+  assert.equal(likelihood(ev(2, "sms", 0, { merchantNormalized: "컬리" })), null, "가맹점 다름");
+  // 2026-12-09 사용자 결정: 쿠팡 ↔ 쿠팡이츠는 메일·문자 비교에서만, 승인 5분 이내일 때만 높음 (정규화는 그대로)
+  assert.equal(likelihood(ev(2, "sms", 0, { merchantNormalized: "쿠팡이츠" })), "높음");
+  assert.equal(likelihood(ev(2, "sms", 301, { merchantNormalized: "쿠팡이츠" })), null, "예외 쌍은 낮음으로 잡지 않는다");
   assert.equal(likelihood(ev(2, "sms", 0, { eventType: "TOP_UP" })), null);
   // 2026-12-08 사용자 결정: 한쪽이라도 날짜만 있으면 같은 KST 날짜일 때 낮음으로만 (높음·자동 차감 없음)
   const dateOnly = findDuplicateCandidates(email, [ev(2, "sms", 0, { time: null, date: { date: "2026-12-06", kind: "주문일" } })])[0];

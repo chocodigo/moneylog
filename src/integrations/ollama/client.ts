@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { loadEnv } from "../env.ts";
+import { QUERY_SYSTEM_PROMPT, buildQueryUserPrompt, llmQuerySchema, type LlmQuery } from "../../core/query.ts";
 import { REPLY_SYSTEM_PROMPT, buildReplyUserPrompt, llmReplySchema, type LlmReply } from "../../core/reply.ts";
 import {
   EXTRACTION_SYSTEM_PROMPT,
@@ -46,7 +47,7 @@ function requestOnce(source: SpendingSource, options: OllamaOptions): Promise<Ex
   return chatJson(llmExtractionSchema, responseFormat, EXTRACTION_SYSTEM_PROMPT, buildExtractionUserPrompt(source), options);
 }
 
-// 형식을 강제한 JSON 응답 한 번. 결제 추출과 답장 해석(Task 9)이 같이 쓴다
+// 형식을 강제한 JSON 응답 한 번. 결제 추출, 답장 해석(Task 9), 조회 해석(Task 16)이 같이 쓴다
 async function chatJson<T>(
   schema: z.ZodType<T>,
   format: unknown,
@@ -107,6 +108,15 @@ const replyFormat = z.toJSONSchema(llmReplySchema);
 // 충전 질문에 대한 답장을 구조화한다 (Task 9). 형식 오류만 한 번 다시 묻는다. 값 검증은 core/reply.ts의 decideReply가 한다
 export async function interpretReplyWithOllama(text: string, options: OllamaOptions): Promise<{ ok: true; data: LlmReply } | { ok: false; error: string }> {
   const ask = () => chatJson(llmReplySchema, replyFormat, REPLY_SYSTEM_PROMPT, buildReplyUserPrompt(text), options);
+  const first = await ask();
+  return !first.ok && RETRYABLE.has(first.error) ? ask() : first;
+}
+
+const queryFormat = z.toJSONSchema(llmQuerySchema);
+
+// 소비 조회 질문에서 의도·조건만 뽑는다 (Task 16). 규칙으로 해석하지 못한 질문만 온다. 값 검증은 core/query.ts의 resolveLlmQuery가 한다
+export async function interpretQueryWithOllama(text: string, options: OllamaOptions): Promise<{ ok: true; data: LlmQuery } | { ok: false; error: string }> {
+  const ask = () => chatJson(llmQuerySchema, queryFormat, QUERY_SYSTEM_PROMPT, buildQueryUserPrompt(text), options);
   const first = await ask();
   return !first.ok && RETRYABLE.has(first.error) ? ask() : first;
 }

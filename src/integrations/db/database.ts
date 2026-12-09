@@ -222,6 +222,42 @@ CREATE TABLE IF NOT EXISTS manual_report_sends (
   last_error  TEXT,
   created_at  TEXT NOT NULL
 );
+
+-- 아래 둘은 실시간 조회 (Task 16, 2026-12-09 사용자 결정). 기존 테이블은 바꾸지 않고 새로 만든다
+
+-- 디스코드 조회 메시지 처리 기록. 메시지 번호가 기본 키라 같은 메시지는 한 번만 답한다
+-- 질문 본문은 저장하지 않는다. 조회는 결제를 만들지 않으므로 reply_messages(충전 답장 원본)와 따로 둔다
+CREATE TABLE IF NOT EXISTS query_messages (
+  message_id   TEXT PRIMARY KEY,
+  channel_id   TEXT NOT NULL,
+  author_id    TEXT NOT NULL,
+  received_at  TEXT NOT NULL,
+  -- rule: 규칙으로 해석, ai: Ollama로 해석
+  method       TEXT CHECK (method IN ('rule', 'ai')),
+  intent       TEXT,
+  -- processing: 처리 중(멈췄으면 결과 모름), answered: 조회 결과를 만듦, not_understood: 조회로 알아듣지 못함(안내 보냄),
+  -- ai_failed: Ollama 실패(다시 질문 안내), error: 조회 중 오류
+  status       TEXT NOT NULL CHECK (status IN ('processing', 'answered', 'not_understood', 'ai_failed', 'error')),
+  -- 오류 종류만 (Ollama·메신저 오류 이름). 본문·금액은 남기지 않는다
+  last_error   TEXT,
+  created_at   TEXT NOT NULL,
+  processed_at TEXT
+);
+
+-- Gmail 수집 상태 (한 행). 재시작 뒤에도 조회에서 마지막 수집과 인증 만료를 확인하려고 둔다
+-- 토큰·메일 원문·오류 메시지는 넣지 않는다. 오류는 종류(auth, timeout, network, http_NNN, unknown)만
+CREATE TABLE IF NOT EXISTS gmail_sync_status (
+  id                   INTEGER PRIMARY KEY CHECK (id = 1),
+  last_attempt_at      TEXT,
+  last_success_at      TEXT,
+  -- 마지막으로 성공한 수집에서 새로 저장한 주문 메일 수
+  last_saved_count     INTEGER,
+  last_error_kind      TEXT,
+  last_error_at        TEXT,
+  -- 성공하면 0으로 돌아간다
+  consecutive_failures INTEGER NOT NULL DEFAULT 0,
+  updated_at           TEXT NOT NULL
+);
 `;
 
 export function openDatabase(path: string = DEFAULT_DATABASE_PATH): DatabaseSync {

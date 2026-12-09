@@ -43,6 +43,8 @@ export interface ReportCandidate {
   bothCounted: boolean;
   // 시각 없이 날짜(결제일·주문일)만 같아서 잡은 후보. 항상 낮음이라 자동 차감하지 않는다
   dateOnly: boolean;
+  // 일대일 높음 쌍에서 남길 쪽. 없으면 메일. 쿠팡 ↔ 쿠팡이츠 예외 쌍은 쿠팡이츠 쪽(문자)을 남긴다 (duplicates.ts keptSide)
+  keep?: "email" | "sms";
 }
 
 // 답장 결제와 메일·문자 결제의 중복 후보. 답장에는 승인 시각이 없어 날짜만 같은 낮음뿐이다 (PRD 7.2). 자동 차감하지 않는다
@@ -80,6 +82,7 @@ const sum = (events: ReportEvent[]): Bucket => ({ count: events.length, amount: 
 // 중복 조정 대상(뺄 이벤트 ID)을 후보 테이블 전체로 한 번 정한다 (PRD 9.1)
 // 날짜 범위 안에서만 보면 전체로는 다대다인 쌍이 일대일처럼 보여 잘못 빠질 수 있다. 일간·월간이 같은 결과를 쓴다
 // 일대일 높음 쌍: 가능성 높음이고 두 이벤트가 다른 어떤 후보에도 없다. 양쪽 다 검증된 금액이므로 메일을 남기고 문자를 뺀다
+// 예외 쌍(쿠팡 ↔ 쿠팡이츠)은 실제 사용처인 문자를 남기고 메일을 뺀다 (keep)
 // touchedByReplies: 답장 결제와도 후보인 메일·문자 이벤트. 그 이벤트가 걸린 쌍은 일대일이 아니라 다대다다
 export function planDuplicateAdjustment(candidates: ReportCandidate[], touchedByReplies: ReadonlySet<number> = new Set()): Map<number, number> {
   const appearances = new Map<number, number>();
@@ -88,14 +91,24 @@ export function planDuplicateAdjustment(candidates: ReportCandidate[], touchedBy
     appearances.set(c.emailEventId, (appearances.get(c.emailEventId) ?? 0) + 1);
     appearances.set(c.smsEventId, (appearances.get(c.smsEventId) ?? 0) + 1);
   }
-  // 뺄 문자 이벤트 ID → 남기는 메일 이벤트 ID
+  // 뺄 이벤트 ID → 남기는 이벤트 ID
   const deducted = new Map<number, number>();
   for (const c of candidates) {
     if (c.likelihood !== "높음" || !c.bothCounted) continue;
     if (appearances.get(c.emailEventId) !== 1 || appearances.get(c.smsEventId) !== 1) continue;
-    deducted.set(c.smsEventId, c.emailEventId);
+    if (c.keep === "sms") deducted.set(c.emailEventId, c.smsEventId);
+    else deducted.set(c.smsEventId, c.emailEventId);
   }
   return deducted;
+}
+
+export function isDeductedPair(c: Pick<ReportCandidate, "emailEventId" | "smsEventId">, deducted: ReadonlyMap<number, number>): boolean {
+  return deducted.get(c.smsEventId) === c.emailEventId || deducted.get(c.emailEventId) === c.smsEventId;
+}
+
+// 잠정 제외된 결제에 붙이는 설명. 남긴 쪽은 항상 반대 출처다 (후보는 메일 ↔ 문자)
+export function deductedNote(e: Pick<ReportEvent, "source">, keptId: number): string {
+  return ` (${e.source === "email" ? "문자" : "메일"} #${keptId}와 같은 결제로 보고 잠정 제외)`;
 }
 
 export type CandidateKind = "일대일 높음" | "낮음" | "다대다";
@@ -181,7 +194,7 @@ export function buildDailyReport({ date, events, candidates, replyCandidates = [
     refunds: listed("REFUND"),
     duplicates: candidates
       .filter((c) => todayIds.has(c.emailEventId) || todayIds.has(c.smsEventId))
-      .map((c) => ({ ...c, kind: candidateKind(c, candidates, touchedByReplies), deducted: deducted.get(c.smsEventId) === c.emailEventId })),
+      .map((c) => ({ ...c, kind: candidateKind(c, candidates, touchedByReplies), deducted: isDeductedPair(c, deducted) })),
     replyDuplicates: replyCandidates.filter((c) => todayIds.has(c.replyEventId) || todayIds.has(c.eventId)),
     undatedToday: undated.filter((e) => e.receivedDate === date),
     undatedMonth: sum(undated),
@@ -216,22 +229,22 @@ export function isValidDate(date: string): boolean {
   return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === date;
 }
 
-const won = (n: number) => `${n.toLocaleString("ko-KR")}원`;
+export const won = (n: number) => `${n.toLocaleString("ko-KR")}원`;
 const WEEKDAYS = ["일", "월", "화", "수", "목", "금", "토"];
-function dateLabel(date: string): string {
+export function dateLabel(date: string): string {
   const [y, m, d] = date.split("-").map(Number) as [number, number, number];
   return `${m}월 ${d}일(${WEEKDAYS[new Date(Date.UTC(y, m - 1, d)).getUTCDay()]})`;
 }
-const sourceLabel = (e: ReportEvent) => (e.source === "email" ? "메일" : e.source === "sms" ? "문자" : "답장");
+export const sourceLabel = (e: Pick<ReportEvent, "source">) => (e.source === "email" ? "메일" : e.source === "sms" ? "문자" : "답장");
 // 답장 결제는 음수 번호라 R을 붙여 양수로 보여 준다
-const idOf = (e: Pick<ReportEvent, "id" | "source">) => (e.source === "reply" ? `#R${-e.id}` : `#${e.id}`);
-const merchantOf = (e: ReportEvent) => e.merchant ?? "가맹점 모름";
-function itemsOf(e: ReportEvent): string {
+export const idOf = (e: Pick<ReportEvent, "id" | "source">) => (e.source === "reply" ? `#R${-e.id}` : `#${e.id}`);
+export const merchantOf = (e: Pick<ReportEvent, "merchant">) => e.merchant ?? "가맹점 모름";
+export function itemsOf(e: Pick<ReportEvent, "items">): string {
   if (e.items.length === 0) return "";
   return ` · ${e.items[0]}${e.items.length > 1 ? ` 외 ${e.items.length - 1}개` : ""}`;
 }
 // 미확인 금액은 사실처럼 보이지 않게 "AI 참고"를 붙인다
-const aiAmount = (e: ReportEvent) => (e.llmAmount !== null ? `AI 참고 ${won(e.llmAmount)}` : "금액 모름");
+export const aiAmount = (e: Pick<ReportEvent, "llmAmount">) => (e.llmAmount !== null ? `AI 참고 ${won(e.llmAmount)}` : "금액 모름");
 
 function totalsLines(t: SpendingTotals, needsReview: number | null): string[] {
   const lines = [
@@ -267,7 +280,7 @@ export function formatDailyReport(report: DailyReport, aiSummary: string | null)
       const ordered = e.paidDateBasis === "주문";
       const time = e.paidTime ? `${ordered ? "주문 " : ""}${e.paidTime} ` : "";
       const note =
-        (ordered ? " (주문일 기준 잠정)" : "") + (e.deductedFor !== null ? ` (메일 #${e.deductedFor}와 같은 결제로 보고 잠정 제외)` : "");
+        (ordered ? " (주문일 기준 잠정)" : "") + (e.deductedFor !== null ? deductedNote(e, e.deductedFor) : "");
       lines.push(`- ${time}${merchantOf(e)}${itemsOf(e)} ${won(e.amount!)} [${e.category ?? "미분류"}] ${sourceLabel(e)} ${idOf(e)}${note}`);
     }
     lines.push("");
@@ -303,7 +316,8 @@ export function formatDailyReport(report: DailyReport, aiSummary: string | null)
     for (const c of r.duplicates) {
       const how = c.deducted ? "잠정 한 번만 집계" : "양쪽 모두 집계";
       const basis = c.dateOnly ? ", 날짜만 같음" : "";
-      review.push(`  · ${c.merchantNormalized} ${won(c.amount)} 메일 #${c.emailEventId} ↔ 문자 #${c.smsEventId} (${c.kind}${basis}, ${how})`);
+      const keep = c.deducted ? `, ${c.keep === "sms" ? "문자" : "메일"} 기준` : "";
+      review.push(`  · ${c.merchantNormalized} ${won(c.amount)} 메일 #${c.emailEventId} ↔ 문자 #${c.smsEventId} (${c.kind}${basis}, ${how}${keep})`);
     }
   }
   if (r.replyDuplicates.length > 0) {
